@@ -1,0 +1,357 @@
+#!/bin/sh
+# r3mini-phy-guard —— 两个 2.5G 口（eth0 LAN、eth1 WAN）的 Airoha EN8811H PHY 卡死后自动恢复。
+#
+# 2026-12-16 18:58 起 eth1 出过一次：PHY 里的 MCU 固件跑死，carrier 仍是 1，却收不到任何帧
+# （rx_packets 不涨、网关 ARP INCOMPLETE），内核日志一行没有。这时 down/up 也救不回来：
+# 驱动 air_en8811h 只在 probe 时下载固件，up 时只软重启 MCU，于是报
+#   en8811h_wait_mcu_ready failed: -110 / MCU not ready: 0x0 / mtk_open: could not attach PHY: -19
+# 只有把 PHY 驱动 unbind 再 bind（重新 probe、重新下载固件）才能恢复。健康的 PHY 正常 down/up 没事
+# （同一天 eth0 down/up 一次，0.6 秒就接回）。
+#
+# 每分钟查一次，遇到下面两种情况就对那个口做 unbind/bind：
+#   attach：口子起不来，内核日志新出现「<口>: mtk_open: could not attach PHY」。
+#   stall ：口子 up、carrier=1、这期间没有掉线重连过，但一分钟里一个包都没收到，
+#           主动探测（eth1 ping 网关；eth0 ping 最近从网线进来的邻居）也没换来一个包；
+#           连续 STALL_LIMIT 次才动手。eth0 上找不到网线邻居就当作没人用，不动手。
+# 同一个口两次动手至少隔 MIN_GAP 秒；动手后没好，间隔翻倍（最多 6 小时），口子恢复收包后清零。
+#
+# 用法：r3mini-phy-guard run|dry-run|status|rebind <口>|install|uninstall
+#   dry-run：每个口当场测一次，只打印判断，不动手、不写状态。
+#   rebind <口>：手动重新绑定（演练或手动恢复用），不受间隔限制。
+# 环境变量（测试用）：R3PG_SYS R3PG_RUN R3PG_LOG R3PG_CRON R3PG_STALL_LIMIT R3PG_MIN_GAP R3PG_WAIT R3PG_SETTLE
+set -u
+SELF=/usr/sbin/r3mini-phy-guard
+TAG='#r3mini-phy-guard'
+SYS=${R3PG_SYS:-/sys}
+RUN_DIR=${R3PG_RUN:-/tmp/r3mini-phy-guard}
+LOG=${R3PG_LOG:-/mnt/mmcblk0p6/phy-guard/guard.log}
+CRON_FILE=${R3PG_CRON:-/etc/crontabs/root}
+CRON_LINE="* * * * * $SELF run >/dev/null 2>&1 $TAG"
+STALL_LIMIT=${R3PG_STALL_LIMIT:-2}
+MIN_GAP=${R3PG_MIN_GAP:-600}
+MAX_GAP=21600
+WAIT=${R3PG_WAIT:-20}
+SETTLE=${R3PG_SETTLE:-5}
+DRV="$SYS/bus/mdio_bus/drivers/Airoha EN8811H"
+# 口 和 设备树里接的 MDIO 设备（mac@0 → phy@e，mac@1 → phy@f）；接着 PHY 时以 sysfs 为准
+PORTS='eth1:mdio-bus:0f eth0:mdio-bus:0e'
+DRY=0
+
+log() {
+	if [ "$DRY" = 1 ]; then
+		echo "LOG $*"
+		return 0
+	fi
+	mkdir -p "${LOG%/*}" 2>/dev/null
+	printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null
+	if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 524288 ]; then
+		tail -n 300 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	fi
+}
+
+kv_get() { # $1=文件 $2=键
+	[ -f "$1" ] || return 0
+	sed -n "s/^$2=//p" "$1" | tail -1
+}
+
+kv_set() { # $1=文件 $2=键 $3=值
+	[ "$DRY" = 1 ] && return 0
+	mkdir -p "${1%/*}"
+	{ grep -v "^$2=" "$1" 2>/dev/null; printf '%s=%s\n' "$2" "$3"; } >"$1.new" && mv "$1.new" "$1"
+}
+
+num() { # 读 sysfs 数字，读不到给 0
+	_v=$(cat "$1" 2>/dev/null)
+	case "$_v" in
+		''|*[!0-9]*) echo 0 ;;
+		*) echo "$_v" ;;
+	esac
+}
+
+is_up() { # 口的 IFF_UP 位（sh 的函数共用变量，这里的名字不能和调用方的撞）
+	_fl=$(cat "$SYS/class/net/$1/flags" 2>/dev/null)
+	case "$_fl" in 0x[0-9a-fA-F]*) ;; *) _fl=0 ;; esac
+	[ $(( $_fl & 1 )) -eq 1 ]
+}
+
+attached() { [ -e "$SYS/class/net/$1/phydev" ]; }
+
+carrier() { cat "$SYS/class/net/$1/carrier" 2>/dev/null || echo 0; }
+
+mdio_of() { # $1=口 $2=默认
+	if attached "$1"; then
+		m=$(readlink "$SYS/class/net/$1/phydev" 2>/dev/null)
+		m=${m##*/}
+		[ -n "$m" ] && { echo "$m"; return; }
+	fi
+	echo "$2"
+}
+
+ifaces_of() { # netifd 里 device 是这个口的接口（eth1 → wan wan6）
+	uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.device='$1'\$/\1/p"
+}
+
+gw_of() { # eth1 的网关：默认路由优先，取不到用上次记下的
+	g=$(ip -4 route show default dev "$1" 2>/dev/null | awk '{print $3; exit}')
+	[ -n "$g" ] || g=$(kv_get "$RUN_DIR/$1" gw)
+	echo "$g"
+}
+
+wired_neigh() { # 网桥里最近从这个口进来的 MAC 对应的 IPv4 邻居，最多 3 个
+	ruby -e '
+		port = File.read(ARGV[0]).strip.to_i(16)
+		d = File.binread(ARGV[1])
+		(d.bytesize / 16).times do |i|
+			e = d.byteslice(i * 16, 16).bytes
+			next unless (e[6] | (e[12] << 8)) == port && e[7] == 0
+			puts e[0, 6].map { |b| format("%02x", b) }.join(":")
+		end' "$SYS/class/net/$1/brport/port_no" "$SYS/class/net/br-lan/brforward" 2>/dev/null |
+	while read -r mac; do
+		ip -4 neigh show dev br-lan 2>/dev/null | awk -v m="$mac" '$3 == m {print $1; exit}'
+	done | head -n 3
+}
+
+probe() { # $1=口：主动要一点回包；输出探测了几个目标（0=没有可探测的）
+	if [ "$1" = eth1 ]; then
+		g=$(gw_of "$1")
+		[ -n "$g" ] || { echo 0; return; }
+		ping -I "$1" -c 2 -W 1 "$g" >/dev/null 2>&1
+		echo 1
+		return
+	fi
+	t=$(wired_neigh "$1")
+	[ -n "$t" ] || { echo 0; return; }
+	for ip_ in $t; do ping -c 1 -W 1 "$ip_" >/dev/null 2>&1; done
+	echo "$t" | wc -l
+}
+
+rebind() { # $1=口 $2=MDIO
+	ip link set "$1" down 2>/dev/null
+	echo "$2" >"$DRV/unbind" 2>/dev/null
+	echo "$2" >"$DRV/bind" 2>/dev/null
+	ip link set "$1" up 2>/dev/null
+}
+
+verify() { # $1=口：等 PHY 接回、carrier=1、收到包；eth1 还要 netifd 接口起来。输出 1=好了 0=没好
+	n=$SYS/class/net/$1
+	i=0
+	while [ "$i" -lt "$WAIT" ]; do
+		attached "$1" && [ "$(carrier "$1")" = 1 ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	attached "$1" && [ "$(carrier "$1")" = 1 ] || { echo 0; return; }
+	sleep "$SETTLE"
+	for x in $(ifaces_of "$1"); do
+		ifstatus "$x" 2>/dev/null | grep -q '"up": true' || ifup "$x" 2>/dev/null
+	done
+	r0=$(num "$n/statistics/rx_packets")
+	while [ "$i" -lt "$WAIT" ]; do
+		[ "$1" = eth1 ] && probe "$1" >/dev/null
+		[ "$(num "$n/statistics/rx_packets")" -gt "$r0" ] && { echo 1; return; }
+		sleep 1
+		i=$((i + 1))
+	done
+	# eth0 的网桥表随 down 清空了，没有可 ping 的；PHY 接回且有载波就算好
+	[ "$1" = eth0 ] && { echo 1; return; }
+	echo 0
+}
+
+act() { # $1=口 $2=MDIO $3=原因 $4=说明 $5=force
+	f=$RUN_DIR/$1
+	t=$(date +%s)
+	last=$(kv_get "$f" last_act)
+	gap=$(kv_get "$f" gap)
+	gap=${gap:-$MIN_GAP}
+	if [ "${5:-}" != force ] && [ -n "$last" ] && [ $((t - last)) -lt "$gap" ]; then
+		log "WAIT $1 $3：距上次动手 $((t - last)) 秒，不到 $gap 秒"
+		return 0
+	fi
+	[ -d "$DRV" ] || { log "ERROR $1 找不到驱动目录 $DRV"; return 1; }
+	if [ "$DRY" = 1 ]; then
+		echo "WOULD_REBIND $1 $2 ($3: $4)"
+		return 0
+	fi
+	log "ACTION $1 $3：$4；重新绑定 PHY $2"
+	logger -t r3mini-phy-guard "ACTION $1 $3: rebind $2" 2>/dev/null
+	rebind "$1" "$2"
+	ok=$(verify "$1")
+	kv_set "$f" last_act "$t"
+	kv_set "$f" stall 0
+	kv_set "$f" rx "$(num "$SYS/class/net/$1/statistics/rx_packets")"
+	kv_set "$f" cc "$(num "$SYS/class/net/$1/carrier_changes")"
+	if [ "$ok" = 1 ]; then
+		log "RESULT $1 OK：PHY 已接回，carrier=1，收包恢复（用时 $(( $(date +%s) - t )) 秒）"
+		logger -t r3mini-phy-guard "RESULT $1 OK" 2>/dev/null
+		echo "REBIND_OK $1"
+	else
+		ng=$((gap * 2))
+		[ "$ng" -gt "$MAX_GAP" ] && ng=$MAX_GAP
+		kv_set "$f" gap "$ng"
+		log "RESULT $1 FAILED：attached=$(attached "$1" && echo 1 || echo 0) carrier=$(carrier "$1")，下次至少隔 $ng 秒"
+		logger -t r3mini-phy-guard "RESULT $1 FAILED" 2>/dev/null
+		echo "REBIND_FAILED $1"
+		return 1
+	fi
+}
+
+check_port() { # $1=口 $2=默认 MDIO
+	n=$SYS/class/net/$1
+	[ -d "$n" ] || return 0
+	f=$RUN_DIR/$1
+	m=$(mdio_of "$1" "$2")
+	rx=$(num "$n/statistics/rx_packets")
+	cc=$(num "$n/carrier_changes")
+
+	if ! attached "$1"; then
+		# 没接上 PHY：只认内核日志里新出现的 attach 失败；你自己 ifdown 的口不碰
+		c=$(dmesg 2>/dev/null | grep -c -F -- "$1: mtk_open: could not attach PHY")
+		seen=$(kv_get "$f" attach_seen)
+		kv_set "$f" attach_seen "$c"
+		if [ "$c" -gt "${seen:-0}" ] && ! is_up "$1"; then
+			act "$1" "$m" attach "内核日志新出现 $((c - ${seen:-0})) 次 could not attach PHY"
+		else
+			echo "IDLE $1 (no PHY attached, nothing new in kernel log)"
+		fi
+		return 0
+	fi
+	[ "$DRY" = 1 ] || kv_set "$f" attach_seen "$(dmesg 2>/dev/null | grep -c -F -- "$1: mtk_open: could not attach PHY")"
+
+	if ! is_up "$1" || [ "$(carrier "$1")" != 1 ]; then
+		kv_set "$f" stall 0
+		kv_set "$f" rx "$rx"
+		kv_set "$f" cc "$cc"
+		echo "IDLE $1 (down or no carrier)"
+		return 0
+	fi
+	[ "$1" = eth1 ] && { g=$(ip -4 route show default dev "$1" 2>/dev/null | awk '{print $3; exit}'); [ -n "$g" ] && kv_set "$f" gw "$g"; }
+
+	last=$(kv_get "$f" rx)
+	lastcc=$(kv_get "$f" cc)
+	if [ "$DRY" != 1 ] && [ -z "$last" ]; then
+		kv_set "$f" rx "$rx"
+		kv_set "$f" cc "$cc"
+		echo "INIT $1 rx=$rx"
+		return 0
+	fi
+	if [ "$DRY" = 1 ]; then
+		last=$rx
+		lastcc=$cc
+		sleep 3
+		rx=$(num "$n/statistics/rx_packets")
+	fi
+	if [ "$rx" -gt "$last" ]; then
+		kv_set "$f" rx "$rx"
+		kv_set "$f" cc "$cc"
+		kv_set "$f" stall 0
+		kv_set "$f" gap "$MIN_GAP"
+		echo "OK $1 rx+$((rx - last))"
+		return 0
+	fi
+	if [ "$cc" != "$lastcc" ]; then
+		# 这期间掉线重连过（拔插线、对端休眠降速），不是 PHY 卡死
+		kv_set "$f" cc "$cc"
+		kv_set "$f" stall 0
+		echo "IDLE $1 (link renegotiated)"
+		return 0
+	fi
+	k=$(probe "$1")
+	sleep 1
+	rx2=$(num "$n/statistics/rx_packets")
+	if [ "$rx2" -gt "$last" ]; then
+		kv_set "$f" rx "$rx2"
+		kv_set "$f" stall 0
+		kv_set "$f" gap "$MIN_GAP"
+		echo "OK $1 rx+$((rx2 - last)) after probe"
+		return 0
+	fi
+	if [ "$k" = 0 ]; then
+		# 没有可探测的对象（eth0 上一分钟没人从网线说话）：当作没人用
+		kv_set "$f" stall 0
+		echo "IDLE $1 (quiet, nothing to probe)"
+		return 0
+	fi
+	s=$(kv_get "$f" stall)
+	s=$(( ${s:-0} + 1 ))
+	kv_set "$f" stall "$s"
+	if [ "$DRY" = 1 ] || [ "$s" -ge "$STALL_LIMIT" ]; then
+		[ "$DRY" = 1 ] || log "STALL $1 连续 $s 次：carrier=1、没掉线，但一分钟没收到包，探测 $k 个目标也没回包"
+		act "$1" "$m" stall "连续 $s 次收不到包（探测 $k 个目标无回包）"
+		return $?
+	fi
+	log "STALL $1 第 $s 次：一分钟没收到包，探测 $k 个目标也没回包；连续 $STALL_LIMIT 次才动手"
+	echo "STALL $1 x$s"
+}
+
+do_run() {
+	for p in $PORTS; do
+		check_port "${p%%:*}" "${p#*:}"
+	done
+}
+
+do_status() {
+	for p in $PORTS; do
+		i=${p%%:*}
+		n=$SYS/class/net/$i
+		[ -d "$n" ] || continue
+		echo "$i mdio=$(mdio_of "$i" "${p#*:}") attached=$(attached "$i" && echo 1 || echo 0) up=$(is_up "$i" && echo 1 || echo 0) carrier=$(carrier "$i") rx=$(num "$n/statistics/rx_packets") carrier_changes=$(num "$n/carrier_changes")"
+		echo "  stall=$(kv_get "$RUN_DIR/$i" stall) last_act=$(kv_get "$RUN_DIR/$i" last_act) gap=$(kv_get "$RUN_DIR/$i" gap)"
+	done
+	echo "cron=$(grep -c -- "$TAG" "$CRON_FILE" 2>/dev/null || echo 0)"
+	echo "log=$LOG"
+	[ -f "$LOG" ] && tail -n 5 "$LOG"
+}
+
+do_install() {
+	mkdir -p "$RUN_DIR" "${LOG%/*}"
+	chmod 755 "$SELF" 2>/dev/null
+	if [ -f "$CRON_FILE" ]; then
+		grep -q -- "$TAG" "$CRON_FILE" || printf '%s\n' "$CRON_LINE" >>"$CRON_FILE"
+	else
+		printf '%s\n' "$CRON_LINE" >"$CRON_FILE"
+	fi
+	cron_reload
+	# crontab 目录原来是空的话，crond 开机时不会启动，这里补上
+	pidof crond >/dev/null || { /etc/init.d/cron enable; /etc/init.d/cron start; } 2>/dev/null
+	grep -q -- "$TAG" "$CRON_FILE" && echo INSTALL_OK || { echo INSTALL_FAILED; return 1; }
+}
+
+cron_reload() { # BusyBox crond 不会自己发现直接改过的 crontab：把用户名写进 cron.update，下一分钟它就重读
+	printf '%s\n' "${CRON_FILE##*/}" >>"${CRON_FILE%/*}/cron.update" 2>/dev/null
+}
+
+do_uninstall() {
+	if [ -f "$CRON_FILE" ]; then
+		grep -v -- "$TAG" "$CRON_FILE" >"$CRON_FILE.new" 2>/dev/null
+		# grep 退出码 1 是“删完一行不剩”，也要写回；大于 1 才是真出错
+		if [ $? -le 1 ]; then mv "$CRON_FILE.new" "$CRON_FILE"; else rm -f "$CRON_FILE.new"; fi
+		cron_reload
+	fi
+	rm -rf "$RUN_DIR"
+	echo UNINSTALL_OK
+}
+
+with_lock() {
+	mkdir -p "$RUN_DIR"
+	exec 9>"$RUN_DIR/lock"
+	flock -n 9 || exit 0
+}
+
+case "${1:-}" in
+	run) with_lock; do_run ;;
+	dry-run) DRY=1; do_run ;;
+	status) do_status ;;
+	rebind)
+		with_lock
+		for p in $PORTS; do
+			[ "${p%%:*}" = "${2:-}" ] || continue
+			act "$2" "$(mdio_of "$2" "${p#*:}")" manual "手动执行 rebind" force
+			exit $?
+		done
+		echo "用法: $0 rebind eth0|eth1"
+		exit 2
+		;;
+	install) do_install ;;
+	uninstall) do_uninstall ;;
+	*) echo "用法: $0 run|dry-run|status|rebind <口>|install|uninstall"; exit 2 ;;
+esac

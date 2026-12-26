@@ -11,3 +11,5 @@ docs/官方资料/** -text
 *.pdf binary
 adblock/** text eol=lf
 mesl-relay/** text eol=lf
+node-dns-guard/** text eol=lf
+scripts/router/** text eol=lf

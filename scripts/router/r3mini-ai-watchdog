@@ -1,0 +1,400 @@
+#!/bin/sh
+# r3mini-ai-watchdog —— 「🤖 AI」组的家宽看门狗。
+# 为什么单独一份：Claude、ChatGPT 这些 AI 域名走「🤖 AI」组，平时手动钉在一个节点上；
+# 这个节点一死，所有 Claude 会话和定时任务一起断。MESL 看门狗只管 MESL，管不到这里。
+#
+# 硬规则：
+#   1. 只切到「家宽」：节点名必须含「家宽」，并且实测通过
+#      https://claude.ai/cdn-cgi/trace 拿出口 IP，再查
+#      https://ip.net.coffee/api/iprisk/<IP>（就是 https://ip.net.coffee/claude/ 页面
+#      显示「家庭住宅IP」用的那个接口），必须 isResidential=true 且 is_datacenter=false。
+#   2. 地区跟用户当前选的节点一致：当前是台湾就只在台湾家宽里切，美国就只在美国家宽里切。
+#   3. 校验不过、缺校验条件、或没有可用的同地区家宽时，保持原样，绝不切到机房或跨地区。
+#   4. 只切家宽校验通过的节点，不会切到 MESL/Fallback/Auto 等组、香港节点或机房节点。
+# 手动选的节点照旧优先，只有它连续失败才动。
+#
+# 用法：r3mini-ai-watchdog run|status|install|uninstall|dry-run
+#   dry-run 只报告会切到哪个节点，不真切、不写 state。
+# 环境变量（测试用）：R3AW_STATE R3AW_RUN R3AW_LOG R3AW_CRON R3AW_FAIL_LIMIT R3AW_TIMEOUT
+#   R3AW_GOOD_LIMIT R3AW_MAX_CAND R3AW_FORCE_FAIL（=1 时把当前节点当作不通，用来演练找候选）
+#   R3AW_PROBE_PORT（隔离核心起始端口，默认 17890）
+set -u
+SELF=/usr/sbin/r3mini-ai-watchdog
+TAG='#r3mini-ai-watchdog'
+GROUP='🤖 AI'
+STATE_DIR=${R3AW_STATE:-/etc/r3mini-ai-watchdog}
+RUN_DIR=${R3AW_RUN:-/tmp/r3mini-ai-watchdog}
+LOG=${R3AW_LOG:-/mnt/mmcblk0p6/ai-watchdog/watch.log}
+CRON_FILE=${R3AW_CRON:-/etc/crontabs/root}
+CRON_LINE="* * * * * $SELF run >/dev/null 2>&1 $TAG"
+FAIL_LIMIT=${R3AW_FAIL_LIMIT:-2}
+TEST_TIMEOUT=${R3AW_TIMEOUT:-5000}
+GOOD_LIMIT=${R3AW_GOOD_LIMIT:-2500}
+MAX_CAND=${R3AW_MAX_CAND:-10}
+FORCE_FAIL=${R3AW_FORCE_FAIL:-0}
+DRY=0
+# 测速用 Claude 自己的地址：能连上就算通（返回什么状态码都行）
+TEST_URL='https%3A%2F%2Fapi.anthropic.com%2F'
+CORE=/etc/openclash/core/clash_meta
+TRACE_URL='https://claude.ai/cdn-cgi/trace'
+IPRISK_URL='https://ip.net.coffee/api/iprisk/'
+PROBE_PORT_BASE=${R3AW_PROBE_PORT:-17890}
+PROBE_PID=''
+PROBE_DIR=''
+RUNTIME_YAML=''
+
+msg() { echo "$*"; }
+log() {
+	mkdir -p "${LOG%/*}" 2>/dev/null
+	printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null
+	# 超过 512KB 就留最后 200 行
+	if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 524288 ]; then
+		tail -n 200 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	fi
+}
+# 运行模式写日志；dry-run 只打印，不改日志
+say() {
+	[ "$DRY" = 1 ] || log "$*"
+	printf '%s\n' "$*"
+}
+
+ctrl() { # $1=路径
+	curl -s -m 8 -H "Authorization: Bearer $SECRET" "http://127.0.0.1:$PORT$1" 2>/dev/null
+}
+
+enc() {
+	ruby -e 'print ARGV[0].bytes.map { |b| format("%%%02X", b) }.join' "$1" 2>/dev/null
+}
+
+delay_of() { # 名称 -> 毫秒；不通时输出空
+	d=$(ctrl "/proxies/$(enc "$1")/delay?url=$TEST_URL&timeout=$TEST_TIMEOUT" | jsonfilter -e '@.delay' 2>/dev/null)
+	case "$d" in
+		''|*[!0-9]*) echo '' ;;
+		*) echo "$d" ;;
+	esac
+}
+
+read_secret() {
+	SECRET=$(uci -q get openclash.config.dashboard_password)
+	PORT=$(uci -q get openclash.config.cn_port)
+	PORT=${PORT:-9090}
+	GROUP_ENC=$(enc "$GROUP")
+	cfg=$(uci -q get openclash.config.config_path 2>/dev/null)
+	[ -n "$cfg" ] && RUNTIME_YAML="/etc/openclash/$(basename "$cfg")"
+}
+
+group_now() { ctrl "/proxies/$GROUP_ENC" | jsonfilter -e '@.now' 2>/dev/null; }
+
+state_get() { # $1=键
+	[ -f "$STATE_DIR/state" ] || { echo ''; return; }
+	sed -n "s/^$1=//p" "$STATE_DIR/state" | tail -1
+}
+
+state_set() { # $1=键 $2=值
+	mkdir -p "$STATE_DIR"
+	grep -v "^$1=" "$STATE_DIR/state" 2>/dev/null >"$STATE_DIR/state.new" || true
+	printf '%s=%s\n' "$1" "$2" >>"$STATE_DIR/state.new"
+	mv "$STATE_DIR/state.new" "$STATE_DIR/state"
+}
+
+lock() {
+	mkdir -p "$RUN_DIR"
+	if mkdir "$RUN_DIR/lock" 2>/dev/null; then
+		echo $$ >"$RUN_DIR/lock/pid"
+		return 0
+	fi
+	# 上一轮的进程已经不在了就接管
+	old=$(cat "$RUN_DIR/lock/pid" 2>/dev/null || echo 0)
+	if [ "$old" -gt 0 ] 2>/dev/null && kill -0 "$old" 2>/dev/null; then
+		return 1
+	fi
+	rm -rf "$RUN_DIR/lock" 2>/dev/null
+	mkdir "$RUN_DIR/lock" 2>/dev/null && echo $$ >"$RUN_DIR/lock/pid" && return 0
+	return 1
+}
+unlock() { rm -rf "$RUN_DIR/lock"; }
+
+json_name() { # 名称 -> {"name":"..."}，名字里有引号/反斜杠就拒绝
+	case "$1" in
+		*'"'*|*'\'*) return 1 ;;
+	esac
+	printf '{"name":"%s"}' "$1"
+}
+
+# 节点名第二段是地区：🇨🇳 台湾 09 家宽 -> 台湾
+region_of() {
+	ruby -e 'w=ARGV[0].split(/\s+/); print(w[1] || "")' "$1" 2>/dev/null
+}
+
+# 地区名 -> ISO 两位国家码（覆盖 AI 组里所有带「家宽」的地区）
+country_of() {
+	ruby -e '
+m={"香港"=>"hk","新加坡"=>"sg","台湾"=>"tw","澳门"=>"mo","菲律宾"=>"ph","马来西亚"=>"my","泰国"=>"th","越南"=>"vn","蒙古国"=>"mn","澳大利亚"=>"au","新西兰"=>"nz","日本"=>"jp","韩国"=>"kr","美国"=>"us","加拿大"=>"ca","墨西哥"=>"mx","阿根廷"=>"ar","乌拉圭"=>"uy","厄瓜多尔"=>"ec","德国"=>"de","英国"=>"gb","法国"=>"fr","捷克"=>"cz","土耳其"=>"tr","哈萨克"=>"kz","巴林"=>"bh","埃塞俄比亚"=>"et"}
+print m[ARGV[0]].to_s' "$1" 2>/dev/null
+}
+
+# 只列当前地区的家宽节点；上次成功过的节点只有同地区且是家宽时才优先
+candidates() { # $1=current $2=region
+	all=$(ctrl "/proxies/$GROUP_ENC" | jsonfilter -e '@.all[*]' 2>/dev/null)
+	[ -n "$all" ] || return 0
+	last=$(state_get last_good)
+	{
+		[ -n "$last" ] && printf '%s\n' "$all" | grep -Fx -- "$last" | grep -F -- "$2" | grep -F -- '家宽'
+		printf '%s\n' "$all" | grep -F -- "$2" | grep -F -- '家宽'
+	} | grep -v -F -- '香港' \
+		| grep -v -x -e 'MESL' -e 'Fallback' -e 'Auto' -e 'DIRECT' -e 'REJECT' -e 'REJECT-DROP' -e 'PASS' \
+		| { [ -n "$1" ] && grep -v -F -x -- "$1" || cat; } | awk '!seen[$0]++'
+}
+
+# 用隔离的 mihomo 核心测一个候选节点，不碰生产分组
+probe_config() { # $1=节点名 $2=输出文件 $3=端口
+	ruby -ryaml -e '
+y=YAML.load_file(ARGV[0]); name=ARGV[1]
+n=(y["proxies"]||[]).find{|p| p["name"]==name}
+abort("NODE_NOT_FOUND") unless n
+cfg={"mixed-port"=>ARGV[3].to_i,"bind-address"=>"127.0.0.1","allow-lan"=>false,"mode"=>"rule","log-level"=>"warning","dns"=>{"enable"=>false},"proxies"=>[n],"rules"=>["MATCH,#{name}"]}
+File.write(ARGV[2], cfg.to_yaml); File.chmod(0600, ARGV[2])' \
+		"$RUNTIME_YAML" "$1" "$2" "$3" 2>/dev/null
+}
+
+probe_start() { # $1=节点名 $2=端口
+	PROBE_DIR="$RUN_DIR/probe"
+	rm -rf "$PROBE_DIR"
+	mkdir -p "$PROBE_DIR" || return 1
+	chmod 700 "$PROBE_DIR"
+	if ! probe_config "$1" "$PROBE_DIR/config.yaml" "$2"; then
+		rm -rf "$PROBE_DIR"; PROBE_DIR=''
+		return 1
+	fi
+	# gid 65534：和 r3mini-node-dns 探测一样绕过 OpenClash 透明代理，直连节点入口
+	ruby -e 'Process.groups=[65534]; Process::Sys.setgid(65534); exec(*ARGV)' \
+		"$CORE" -d "$PROBE_DIR" -f "$PROBE_DIR/config.yaml" >"$PROBE_DIR/core.log" 2>&1 &
+	PROBE_PID=$!
+	return 0
+}
+
+probe_stop() {
+	if [ -n "${PROBE_PID:-}" ]; then
+		kill "$PROBE_PID" 2>/dev/null
+		wait "$PROBE_PID" 2>/dev/null
+		PROBE_PID=''
+	fi
+	if [ -n "${PROBE_DIR:-}" ]; then
+		rm -rf "$PROBE_DIR"
+		PROBE_DIR=''
+	fi
+}
+
+# 隔离核心启动到开始监听约 2 秒；先等它真正监听了再发请求
+probe_wait() { # $1=端口，最多等 12 秒
+	pw_hex=$(printf '%04X' "$1")
+	pw_i=0
+	while [ "$pw_i" -lt 12 ]; do
+		grep -q "0100007F:$pw_hex" /proc/net/tcp 2>/dev/null && return 0
+		kill -0 "$PROBE_PID" 2>/dev/null || return 1
+		pw_i=$((pw_i + 1))
+		sleep 1
+	done
+	return 1
+}
+
+free_probe_port() {
+	fp=$PROBE_PORT_BASE
+	while [ "$fp" -lt $((PROBE_PORT_BASE + 100)) ]; do
+		grep -q "0100007F:$(printf '%04X' "$fp")" /proc/net/tcp 2>/dev/null || { echo "$fp"; return 0; }
+		fp=$((fp + 1))
+	done
+	echo ''
+	return 1
+}
+
+# 校验：经该节点访问 claude.ai 的 trace 拿出口 IP，再查 ip.net.coffee 的 IP 属性。
+# 必须同时满足 非机房(isResidential=true, is_datacenter=false) 与本地区国家码。
+verify_node() { # $1=节点名 $2=期望国家码；通过返回 0
+	vnode=$1; vcc=$2
+	vport=$(free_probe_port)
+	[ -n "$vport" ] || { printf 'FAIL 没有空闲本地端口'; return 1; }
+	probe_start "$vnode" "$vport" || { printf 'NO_NODE_CONFIG'; return 1; }
+	if ! probe_wait "$vport"; then
+		probe_stop
+		printf 'FAIL 隔离核心未监听'
+		return 1
+	fi
+	vip=''
+	vtry=0
+	while [ "$vtry" -lt 2 ]; do
+		vtry=$((vtry + 1))
+		vtrace=$(curl -s -m 8 -x "http://127.0.0.1:$vport" "$TRACE_URL" 2>/dev/null)
+		vip=$(printf '%s\n' "$vtrace" | sed -n 's/^ip=//p' | head -n 1)
+		case "$vip" in
+			''|*[!0-9a-fA-F:.]*) vip='' ;;
+		esac
+		[ -n "$vip" ] && break
+		kill -0 "$PROBE_PID" 2>/dev/null || break
+		sleep 1
+	done
+	if [ -z "$vip" ]; then
+		probe_stop
+		printf 'FAIL claude-trace 没拿到 ip'
+		return 1
+	fi
+	vrisk=$(curl -s -m 12 -x "http://127.0.0.1:$vport" "${IPRISK_URL}${vip}" 2>/dev/null)
+	vres=$(printf '%s' "$vrisk" | grep -Eq '"isResidential"[[:space:]]*:[[:space:]]*true' && echo 1 || echo 0)
+	vdc=$(printf '%s' "$vrisk" | grep -Eq '"is_datacenter"[[:space:]]*:[[:space:]]*false' && echo 1 || echo 0)
+	vgot=$(printf '%s' "$vrisk" | sed -n 's/.*"countryCode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 | tr 'A-Z' 'a-z')
+	probe_stop
+	if [ "$vres" != 1 ] || [ "$vdc" != 1 ]; then
+		printf 'REJECT 非家宽或无法确认非机房 ip=%s isResidential=%s is_datacenter_false=%s' "$vip" "$vres" "$vdc"
+		return 1
+	fi
+	if [ "$vgot" != "$vcc" ]; then
+		printf 'REJECT 地区不符 ip=%s countryCode=%s 期望=%s' "$vip" "$vgot" "$vcc"
+		return 1
+	fi
+	printf 'OK ip=%s countryCode=%s isResidential=true is_datacenter=false' "$vip" "$vgot"
+	return 0
+}
+
+do_run() {
+	read_secret
+	[ -n "$PORT" ] && [ -n "$GROUP_ENC" ] || { say 'SKIP 读不到控制器端口或 ruby 不可用'; return 1; }
+
+	now=$(group_now)
+	[ -n "$now" ] || { say "SKIP 控制器没响应或没有 $GROUP 组"; return 0; }
+
+	if [ "$FORCE_FAIL" = 1 ]; then d=''; else d=$(delay_of "$now"); fi
+	if [ -n "$d" ]; then
+		[ "$DRY" = 1 ] || { state_set fails 0; state_set last_ok "$(date +%s)"; state_set current "$now"; }
+		printf 'OK %s %sms\n' "$now" "$d"
+		return 0
+	fi
+
+	fails=$(state_get fails); fails=$(( ${fails:-0} + 1 ))
+	[ "$FORCE_FAIL" = 1 ] && fails=$FAIL_LIMIT
+	[ "$DRY" = 1 ] || state_set fails "$fails"
+	if [ "$fails" -lt "$FAIL_LIMIT" ]; then
+		[ "$DRY" = 1 ] || log "FAIL $now 第 $fails 次不通，未到阈值 $FAIL_LIMIT"
+		printf 'FAIL %s x%s\n' "$now" "$fails"
+		return 0
+	fi
+
+	region=$(region_of "$now")
+	cc=$(country_of "$region")
+	if [ -z "$region" ] || [ -z "$cc" ]; then
+		say "SKIP 当前节点地区无法识别 now=$now region=$region 不切换"
+		return 0
+	fi
+	if [ ! -x "$CORE" ] || [ -z "$RUNTIME_YAML" ] || [ ! -r "$RUNTIME_YAML" ]; then
+		say "SKIP 缺少家宽校验条件 CORE=$CORE CONFIG=$RUNTIME_YAML 不切换"
+		return 0
+	fi
+
+	say "DEAD $now 连续 $fails 次不通，只在同地区（$region）家宽里找候选"
+	n=0
+	chosen=''
+	chosen_ms=''
+	cands=$(candidates "$now" "$region" | head -n "$MAX_CAND")
+	oldifs=$IFS
+	IFS='
+'
+	for c in $cands; do
+		n=$((n + 1))
+		cd_=$(delay_of "$c")
+		if [ -z "$cd_" ] || [ "$cd_" -gt "$GOOD_LIMIT" ]; then
+			say "SKIP $c 延时不合格 ${cd_:-(不通)}"
+			continue
+		fi
+		vr=$(verify_node "$c" "$cc"); vrc=$?
+		if [ "$vrc" -ne 0 ]; then
+			say "REJECT $c $vr"
+			continue
+		fi
+		say "PASS $c $vr"
+		chosen=$c
+		chosen_ms=$cd_
+		break
+	done
+	IFS=$oldifs
+	if [ -z "$chosen" ]; then
+		say "NONE 试了 $n 个同地区家宽候选都不合格，保持原样等下一轮"
+		printf 'NONE tried=%s\n' "$n"
+		return 0
+	fi
+
+	if [ "$DRY" = 1 ]; then
+		printf 'WOULD_SWITCH %s -> %s %sms tried=%s\n' "$now" "$chosen" "$chosen_ms" "$n"
+		return 0
+	fi
+
+	body=$(json_name "$chosen") || { log "BADNAME $chosen 含引号，跳过"; return 1; }
+	code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 -X PUT -H "Authorization: Bearer $SECRET" \
+		-H 'Content-Type: application/json' "http://127.0.0.1:$PORT/proxies/$GROUP_ENC" --data-binary "$body" 2>/dev/null)
+	after=$(group_now)
+	if [ "$code" = '204' ] && [ "$after" = "$chosen" ]; then
+		state_set fails 0
+		state_set last_good "$chosen"
+		state_set last_switch "$(date +%s)"
+		log "SWITCH $now -> $chosen (${chosen_ms}ms, 试了 $n 个, 同地区家宽校验通过)"
+		printf 'SWITCH %s -> %s %sms\n' "$now" "$chosen" "$chosen_ms"
+	else
+		log "ERROR 切换失败 http=$code now=$after want=$chosen"
+		printf 'ERROR http=%s now=%s\n' "$code" "$after"
+		return 1
+	fi
+}
+
+do_status() {
+	read_secret
+	echo "group=$GROUP current=$(group_now)"
+	echo "fails=$(state_get fails) last_ok=$(state_get last_ok) last_good=$(state_get last_good) last_switch=$(state_get last_switch)"
+	echo "scope=同地区家宽（节点名含家宽 + ip.net.coffee isResidential=true/is_datacenter=false）"
+	echo "cron=$(grep -c -- "$TAG" "$CRON_FILE" 2>/dev/null || echo 0)"
+	echo "log=$LOG"
+	[ -f "$LOG" ] && tail -n 5 "$LOG"
+}
+
+do_install() {
+	mkdir -p "$STATE_DIR" "${LOG%/*}"
+	chmod 755 "$SELF"
+	if [ -f "$CRON_FILE" ]; then
+		grep -q -- "$TAG" "$CRON_FILE" || printf '%s\n' "$CRON_LINE" >>"$CRON_FILE"
+	else
+		printf '%s\n' "$CRON_LINE" >"$CRON_FILE"
+	fi
+	cron_reload
+	# crontab 目录原来是空的话，crond 开机时不会启动，这里补上
+	pidof crond >/dev/null || { /etc/init.d/cron enable; /etc/init.d/cron start; } 2>/dev/null
+	grep -q -- "$TAG" "$CRON_FILE" && msg INSTALL_OK || { msg INSTALL_FAILED; return 1; }
+}
+
+cron_reload() { # BusyBox crond 不会自己发现直接改过的 crontab：把用户名写进 cron.update，下一分钟它就重读
+	printf '%s\n' "${CRON_FILE##*/}" >>"${CRON_FILE%/*}/cron.update" 2>/dev/null
+}
+
+do_uninstall() {
+	if [ -f "$CRON_FILE" ]; then
+		grep -v -- "$TAG" "$CRON_FILE" >"$CRON_FILE.new" 2>/dev/null
+		# grep 退出码 1 是“删完一行不剩”，也要写回；大于 1 才是真出错
+		if [ $? -le 1 ]; then mv "$CRON_FILE.new" "$CRON_FILE"; else rm -f "$CRON_FILE.new"; fi
+		cron_reload
+	fi
+	rm -rf "$STATE_DIR" "$RUN_DIR"
+	msg UNINSTALL_OK
+}
+
+case "${1:-}" in
+	run)
+		lock || exit 0
+		trap 'probe_stop; unlock' EXIT INT TERM
+		do_run
+		;;
+	dry-run)
+		DRY=1
+		trap 'probe_stop' EXIT INT TERM
+		do_run
+		;;
+	status) do_status ;;
+	install) do_install ;;
+	uninstall) do_uninstall ;;
+	*) msg "用法: $0 run|status|install|uninstall|dry-run"; exit 2 ;;
+esac

@@ -16,13 +16,22 @@
 | 风扇管理 | 系统 → 风扇管理 | 按温度控制风扇 | [docs/设备监控与风扇温控.md](docs/设备监控与风扇温控.md) |
 | GPT 夜间省流 | 电脑上的计划任务 | 夜里把 ChatGPT 的分流切到便宜节点，变慢就自动回退，早上切回 | [gpt-night/README.md](gpt-night/README.md) |
 
+没有页面、在后台每分钟跑一轮的守护脚本：
+
+| 脚本 | 做什么 | 先读 |
+|---|---|---|
+| 节点 DNS 防护 | 节点入口域名被 DNS 解析到连不上的 IP 时，自动钉住能连上的 IP，不用重启 OpenClash | [node-dns-guard/README.md](node-dns-guard/README.md) |
+| MESL 入口中转与看门狗 | 把节点入口换成中转主机；当前节点不通时自动换，恢复后切回你选的 | [docs/MESL 入口中转与看门狗.md](docs/MESL%20入口中转与看门狗.md) |
+| AI 分组看门狗 | AI 组的节点不通时，只在同地区、实测是家宽的节点里换 | [docs/AI 分组看门狗与家宽校验.md](docs/AI%20分组看门狗与家宽校验.md) |
+| 网口自动恢复 | 2.5G 网口的 PHY 芯片卡死时自动重新加载固件 | [docs/网口 PHY 卡死与自动恢复.md](docs/网口%20PHY%20卡死与自动恢复.md) |
+
 其他目录：
 
 - `openclash-ui-patch/`：OpenClash 页面修补与只读核验。
 - `filemanager-fix/`：LuCI 文件管理器路径修复。
 - `third_party/netdata-chinese-patch/`：Netdata v1.38.1 简体中文覆盖层，见 [docs/Netdata LuCI 内嵌中文化部署与验收.md](docs/Netdata%20LuCI%20内嵌中文化部署与验收.md)。
 - `device-dashboard/`：设备管理面板原型。
-- `scripts/router/`：整机配置备份、`/tmp` 清理、把配置克隆到第二台 R3 Mini（见 [docs/克隆到第二台 R3 Mini.md](docs/克隆到第二台%20R3%20Mini.md)）。
+- `scripts/router/`：上面三个看门狗脚本和测试，整机配置备份、`/tmp` 清理、把配置克隆到第二台 R3 Mini（见 [docs/克隆到第二台 R3 Mini.md](docs/克隆到第二台%20R3%20Mini.md)）。
 - `scripts/rpi5-sidegw/`：把树莓派 5 做成旁路由的脚本，见 [docs/必读/树莓派5旁路由.md](docs/必读/树莓派5旁路由.md)。
 
 ## 哪些内容只对原作者有效

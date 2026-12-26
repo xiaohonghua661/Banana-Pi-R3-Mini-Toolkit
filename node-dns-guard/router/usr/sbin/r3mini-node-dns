@@ -1,0 +1,972 @@
+#!/bin/sh
+# r3mini-node-dns: subscription-independent guard for proxy node entry domains.
+# Run "r3mini-node-dns help" for usage. The Ruby program starts at the "#!ruby" line.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+exec /usr/bin/ruby -x "$0" "$@"
+#!ruby
+# frozen_string_literal: true
+
+require 'yaml'
+
+VERSION     = '6'
+SELF        = File.expand_path($PROGRAM_NAME)
+INSTALLED   = '/usr/sbin/r3mini-node-dns'
+HOSTS       = ENV.fetch('R3NDNS_HOSTS', '/etc/hosts')
+STATE_DIR   = ENV.fetch('R3NDNS_STATE', '/etc/r3mini-node-dns')
+RUN_DIR     = ENV.fetch('R3NDNS_RUN', '/tmp/r3mini-node-dns')
+CONFIG_ENV  = ENV['R3NDNS_CONFIG']
+CRON_PATH   = ENV.fetch('R3NDNS_CRONTAB_FILE', '/etc/crontabs/root')
+CRON_DIRECT = ENV.key?('R3NDNS_CRONTAB_FILE')
+BEGIN_MARK  = '# BEGIN R3MINI-NODE-DNS'
+END_MARK    = '# END R3MINI-NODE-DNS'
+CRON_TAG    = '#r3mini-node-dns'
+CRON_LINE   = "* * * * * #{INSTALLED} run >/dev/null 2>&1 #{CRON_TAG}"
+BUILTIN_DNS = %w[223.5.5.5 223.6.6.6 119.29.29.29 114.114.114.114 180.76.76.76 1.2.4.8].freeze
+# 按网段向 DNSPod HTTPDNS 查（相当于带 ECS）：移动、联通、电信各取一个地址。换成你所在地运营商网段里的 IP
+ECS_PROBES  = [%w[mobile 111.22.1.1], %w[unicom 42.48.1.1], %w[telecom 113.246.1.1]].freeze
+HTTPDNS     = 'http://119.29.29.29/d'
+WINDOW      = 7 * 86_400
+REFRESH     = 86_400
+MAX_PIN     = 4
+MAX_PORTS   = 2
+PARALLEL    = 16
+META_VERSION = 2
+UDP_TYPES   = %w[hysteria hysteria2 hy2 tuic wireguard masque].freeze
+BYPASS_GID  = 65_534
+LOCK_STALE  = 300
+STALE_RUN   = 300
+
+DOMAIN_RE = /\A(?=.{4,253}\z)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)+\z/
+IPV4_RE   = /\A(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\z/
+
+USAGE = <<~TEXT
+  r3mini-node-dns v#{VERSION}：订阅节点入口域名守护
+
+  计划任务每分钟跑一轮：
+    1. 读 OpenClash 当前运行配置（/etc/openclash/ 下，文件名取自 uci openclash.config.config_path）里所有节点的
+       入口域名和端口，也读配置里 proxy-providers 的本地文件；换订阅、更新订阅后自动跟着变。只管 TCP 类节点：
+       入口本身是 IP 的、#{UDP_TYPES.join('/')} 类型的不管；只看 IPv4（A 记录）。
+    2. 候选 IP 分三组：运行配置 proxy-server-nameserver、default-nameserver 里的明文 DNS 加内置
+       #{BUILTIN_DNS.join(' ')} 的答案，加上运行配置里域名形式的 DoH（节点商自己的那种）
+       的答案（第 1 组）；DNSPod HTTPDNS 按移动/联通/电信网段查的答案（第 2 组）；7 天内测通过的答案（第 3 组）。
+    3. 以 gid #{BYPASS_GID} 绕过 OpenClash 直连测每个候选：每个域名最多测 #{MAX_PORTS} 个端口，都在 3 秒内 TCP 连上才算通；
+       没连上的马上再测一次，两次都不通才算不通。
+    4. 7 天内 DNS 给过连不上的答案、或被 mark 的域名受保护：在 /etc/hosts 受管段里钉到测通的 IP，最多 #{MAX_PIN} 个。
+       已经钉着、这一轮仍测得通的 IP 保持原来的顺序；新测通的按第 1、2、3 组、同组按发现顺序排在后面；不按延迟。
+       内核按这个顺序拨。没受保护的域名不钉，照常走 DNS。受保护域名的候选全都不通时，保留上一次钉的
+       （钉着的就是刚测不通的 IP，和 DNS 给的一样坏，不会更差）。
+    内核拨节点时先查 hosts（含 /etc/hosts，文件变了 5 秒内生效），不用重载 OpenClash；SOCKS5 小内核同样生效。
+
+  命令（都要 root）：
+    run            跑一轮，按需改写受管段（计划任务用）；没装（没有 STATE_DIR）时什么都不做
+    dry-run        跑一轮只打印结论：不改 /etc/hosts 和状态，不占锁；只在 RUN_DIR 里写入口域名缓存
+    status         只读：装没装、计划任务在不在、上一轮多久以前（超过 #{STALE_RUN} 秒标 STALE）、上一轮报告或错误、受管段、保护到期时间
+    install        建状态目录、加计划任务、马上跑一轮；可重复执行，计划任务那一行重复时合并成一行
+    uninstall      依次删受管段、计划任务、STATE_DIR，再删 RUN_DIR；脚本本身另删
+    mark <域名>    记成"刚出过坏答案"，保护 7 天，下一轮生效
+    unmark <域名>  取消保护；之后 DNS 再给出连不上的答案，会自动重新受保护
+    help           本说明
+
+  报告行（run、dry-run 输出，status 里也有）：
+    <域名> ports=<测的端口> guarded=yes|no [until=<保护到期 月-日T时:分>] pin=<受管段里的 IP，按拨号顺序；- 是没钉>
+    dead=<本轮 DNS 答案里连不上的> good=<测通的候选(连接毫秒)> answers=<本轮 DNS 给的全部答案>
+    行尾 ALL_DEAD_KEEP_PREVIOUS：受保护，候选全不通，保留上次钉的；ALL_DEAD_NO_PIN：候选全不通，之前也没钉过
+  每轮最后一行：
+    RESULT_OK changed=yes|no pinned=<钉了几个域名> domains=<入口域名数>
+      行尾带 WARN_SYSTEM_HOSTS_OFF：运行配置写了 dns.use-system-hosts: false，正式内核不读 /etc/hosts，钉了也没用
+    NO_DNS ...         所有 DNS 都没给出入口 IP（外网断了，或能用的 DNS 都查不到入口域名），本轮不改文件
+    LOCKED ...         上一轮还没跑完，本轮跳过；超过 #{LOCK_STALE} 秒的锁下一轮自动清掉
+    NOT_INSTALLED ...  没有 STATE_DIR，什么都不做
+  其他命令：INSTALL_OK（首轮也成功）、INSTALL_INCOMPLETE（计划任务已加但首轮没成功，退出码 5）、
+  UNINSTALL_OK、MARKED、UNMARKED。
+
+  文件（STATE_DIR=#{STATE_DIR}，RUN_DIR=#{RUN_DIR}，RUN_DIR 在内存里，重启就没了）：
+    /etc/hosts             受管段 "#{BEGIN_MARK} ..." 到 "#{END_MARK}"，段外内容不动；
+                           首尾标记不成对或不止一段时不动文件，报 HOSTS_BLOCK_BROKEN
+    STATE_DIR/seen         测通过的答案：域名 IP Unix秒（同一条一天最多刷新一次）
+    STATE_DIR/flaky        受保护的域名：域名 Unix秒（从该时刻起保护 7 天，自动发现的每天顺延一次）
+    RUN_DIR/last           上一轮报告；出错时是 ERROR 和 error_kind 那一行
+    RUN_DIR/log            受管段每次变化，最多 500 行；变化也写系统日志（标签 r3mini-node-dns），
+                           出错时同一种 error_kind 连着出现只写一次系统日志
+    RUN_DIR/targets.yaml   入口域名缓存，运行配置或 provider 文件变了就重读
+    RUN_DIR/lock           防两轮重叠的锁（目录，里面的 owner 写着持有者 PID）；超过 #{LOCK_STALE} 秒算卡住，
+                           会被下一轮接管。被接管的那一轮恢复后发现锁不是自己的，什么都不写（LOCK_LOST）
+
+  出错时 stderr 输出一行 error_kind=<名字>（run 时同时写进 RUN_DIR/last）：
+    CONFIG_PATH_MISSING  uci openclash.config.config_path 为空，没改文件                        退出码 3
+    CONFIG_UNREADABLE    运行配置读不到或不是合法 YAML，没改文件；OpenClash 正在重写时也会这样，下一轮自动恢复  退出码 3
+    HOSTS_BLOCK_BROKEN   /etc/hosts 受管段首尾不成对或不止一段，没改文件，要人工看              退出码 4
+    HOSTS_IS_SYMLINK     /etc/hosts 是符号链接，没改文件                                       退出码 4
+    HOSTS_WRITE_FAILED   写 /etc/hosts 失败，没改文件                                          退出码 4
+    STATE_WRITE_FAILED   /etc/hosts 已按本轮结果写好，但状态或报告没写成                       退出码 5
+    STATE_DIR_FAILED     建或删状态目录失败                                                    退出码 2
+    SETGID_FAILED        切换到 gid #{BYPASS_GID} 失败                                                  退出码 2
+    NOT_ROOT             要 root                                                               退出码 2
+    CRON_READ_FAILED     读 #{CRON_PATH} 失败，没改计划任务                                 退出码 2
+    CRON_WRITE_FAILED    写计划任务失败或写完回读不符                                          退出码 2
+    LOCK_TIMEOUT         mark、unmark、uninstall 等太久拿不到锁，没改文件；多半有一轮卡住了    退出码 2
+    LOCK_LOST            这一轮跑太久，锁被接管或守护已卸载，没改文件                          退出码 6
+    BAD_DOMAIN           mark、unmark 的参数不是域名                                           退出码 2
+    USAGE                命令不认识                                                            退出码 2
+
+  测试用环境变量：R3NDNS_HOSTS、R3NDNS_STATE、R3NDNS_RUN、R3NDNS_CONFIG（运行配置路径）、
+  R3NDNS_CRONTAB_FILE（直接读写这个文件，不调 crontab 命令）。
+TEXT
+
+$stdout.sync = true
+$r3_mode = nil
+$r3_lock = nil
+
+def die(kind, msg, code)
+  line = "error_kind=#{kind} #{msg}"
+  warn line
+  record_error(line, kind) if $r3_mode == :run
+  exit code
+end
+
+# run 出错时把错误写进 RUN_DIR/last，status 才看得见；同一种错误连着出现只写一次系统日志
+def record_error(line, kind)
+  return unless File.directory?(RUN_DIR)
+
+  last = File.join(RUN_DIR, 'last')
+  prev = File.file?(last) ? File.read(last) : ''
+  File.write(last, "time=#{Time.now.strftime('%F %T %z')} ERROR\n#{line}\n")
+  capture(['logger', '-t', 'r3mini-node-dns', line], 5) unless prev.include?("error_kind=#{kind} ")
+rescue StandardError
+  nil
+end
+
+def require_root!
+  die('NOT_ROOT', '要 root', 2) unless Process.uid.zero?
+end
+
+def mono
+  Process.clock_gettime(Process::CLOCK_MONOTONIC)
+end
+
+# 跑外部命令取标准输出，最多等 limit 秒；不经过 shell。
+def capture(argv, limit)
+  r, w = IO.pipe
+  begin
+    pid = Process.spawn(*argv, in: File::NULL, out: w, err: File::NULL)
+  rescue SystemCallError
+    return ''
+  ensure
+    w.close
+  end
+  out = +''.b # DoH 应答是二进制，字符串必须按字节装，混进 UTF-8 会抛 Encoding::CompatibilityError
+  deadline = mono + limit
+  loop do
+    left = deadline - mono
+    break if left <= 0
+    break unless IO.select([r], nil, nil, left)
+
+    chunk = r.read_nonblock(65_536, exception: false)
+    break if chunk.nil?
+
+    out << chunk if chunk.is_a?(String)
+  end
+  begin
+    Process.kill('KILL', pid)
+  rescue SystemCallError
+    nil
+  end
+  Process.wait(pid)
+  out
+ensure
+  r.close unless r.closed?
+end
+
+def parallel(jobs)
+  out = Array.new(jobs.size)
+  jobs.each_slice(PARALLEL).with_index do |slice, s|
+    slice.each_with_index.map do |job, i|
+      Thread.new do
+        out[(s * PARALLEL) + i] = begin
+          job.call
+        rescue StandardError
+          nil
+        end
+      end
+    end.each(&:join)
+  end
+  out
+end
+
+def public_ip?(ip)
+  return false unless ip.match?(IPV4_RE)
+
+  a, b = ip.split('.').map(&:to_i)
+  return false if a.zero? || a == 10 || a == 127 || a >= 224
+  return false if a == 100 && (64..127).cover?(b)
+  return false if a == 169 && b == 254
+  return false if a == 172 && (16..31).cover?(b)
+  return false if a == 192 && b == 168
+  return false if a == 198 && (18..19).cover?(b)
+
+  true
+end
+
+def write_atomic(path, text, mode = 0o644)
+  tmp = "#{path}.tmp.#{Process.pid}"
+  File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, mode) do |f|
+    f.write(text)
+    f.flush
+    f.fsync
+  end
+  File.chown(0, 0, tmp) if Process.uid.zero?
+  File.chmod(mode, tmp)
+  File.rename(tmp, path)
+ensure
+  File.unlink(tmp) if tmp && File.exist?(tmp)
+end
+
+def write_if_changed(path, text)
+  return false if File.file?(path) && File.read(path) == text
+
+  write_atomic(path, text)
+  true
+end
+
+def ensure_dirs(state:)
+  (state ? [STATE_DIR, RUN_DIR] : [RUN_DIR]).each do |dir|
+    next if File.directory?(dir)
+
+    Dir.mkdir(dir, 0o755)
+    File.chown(0, 0, dir) if Process.uid.zero?
+  end
+rescue SystemCallError => e
+  die('STATE_DIR_FAILED', e.message, 2)
+end
+
+# 锁是 RUN_DIR/lock 目录，里面的 owner 文件写着持有者 PID。
+# 超过 LOCK_STALE 秒的锁会被别人接管，所以写 /etc/hosts 前还要用 lock_owned? 确认锁仍是自己的。
+def acquire_lock(wait)
+  lock = File.join(RUN_DIR, 'lock')
+  deadline = mono + wait
+  stale_tried = false
+  loop do
+    begin
+      Dir.mkdir(lock)
+      begin
+        File.write(File.join(lock, 'owner'), "#{Process.pid}\n")
+      rescue SystemCallError => e
+        clear_lock(lock)
+        die('STATE_DIR_FAILED', "写锁文件失败：#{e.message}", 2)
+      end
+      return lock
+    rescue Errno::EEXIST
+      age = begin
+        Time.now.to_i - File.mtime(lock).to_i
+      rescue SystemCallError
+        0
+      end
+      if age > LOCK_STALE && !stale_tried
+        stale_tried = true
+        clear_lock(lock)
+        next
+      end
+      return nil if mono >= deadline
+
+      sleep 1
+    end
+  end
+end
+
+def clear_lock(lock)
+  owner = File.join(lock, 'owner')
+  File.unlink(owner) if File.exist?(owner)
+  Dir.rmdir(lock)
+rescue SystemCallError
+  nil
+end
+
+def lock_owned?(lock)
+  !lock.nil? && File.read(File.join(lock, 'owner')).strip == Process.pid.to_s
+rescue SystemCallError
+  false
+end
+
+# 只放自己的锁；锁已被接管时不动别人的
+def release_lock(lock)
+  clear_lock(lock) if lock_owned?(lock)
+end
+
+def with_lock(wait)
+  lock = acquire_lock(wait)
+  die('LOCK_TIMEOUT', "等了 #{wait} 秒还拿不到锁 #{File.join(RUN_DIR, 'lock')}，没改文件", 2) unless lock
+  begin
+    yield
+  ensure
+    release_lock(lock)
+  end
+end
+
+def drop_gid!
+  return if Process.gid == BYPASS_GID && Process.egid == BYPASS_GID
+
+  Process.groups = [BYPASS_GID]
+  Process::Sys.setgid(BYPASS_GID)
+rescue SystemCallError => e
+  die('SETGID_FAILED', "切换到 gid #{BYPASS_GID} 失败：#{e.message}", 2)
+end
+
+# ---------- 运行配置 ----------
+
+def runtime_config_path
+  return CONFIG_ENV unless CONFIG_ENV.nil? || CONFIG_ENV.empty?
+
+  raw = capture(%w[uci -q get openclash.config.config_path], 5).strip
+  die('CONFIG_PATH_MISSING', 'uci openclash.config.config_path 为空，没改文件', 3) if raw.empty?
+  File.join('/etc/openclash', File.basename(raw))
+end
+
+def plain_dns(list)
+  Array(list).filter_map do |item|
+    m = item.to_s.strip.sub(%r{\Audp://}, '').match(/\A(\d{1,3}(?:\.\d{1,3}){3})(?::53)?\z/)
+    m && m[1].match?(IPV4_RE) ? m[1] : nil
+  end
+end
+
+# https DoH（订阅给入口域名用的那种，例如 https://dns.example.com:8443/api-query）。
+# 只收主机名形式的，IP 字面量（1.1.1.1 等公共 DoH）和带 #策略 后缀的跳过：它们的答案与明文 DNS 相同。
+def doh_list(list)
+  Array(list).filter_map do |item|
+    s = item.to_s.strip
+    m = s.match(%r{\Ahttps://([A-Za-z0-9][A-Za-z0-9.-]*)(?::(\d+))?(/[A-Za-z0-9._~/-]*)?\z})
+    next unless m && m[1].match?(DOMAIN_RE) && !m[1].match?(IPV4_RE)
+
+    port = (m[2] || '443').to_i
+    next unless port.between?(1, 65_535)
+
+    [s, m[1], port]
+  end.uniq
+end
+
+# RFC8484 wire 格式查询：节点商 DoH 不认 JSON 查询（返回 Bad Request）
+def dns_wire_query(domain)
+  q = [rand(65_535), 0x0100, 1, 0, 0, 0].pack('n6')
+  domain.split('.').each { |l| q << [l.size].pack('C') << l }
+  q << "\x00".b << [1, 1].pack('n')
+  [q].pack('m0').tr('+/', '-_').delete('=')
+end
+
+def dns_wire_parse(buf)
+  return [] if buf.nil? || buf.bytesize < 12
+
+  qd, an = buf.unpack('x4n2')
+  pos = 12
+  skip = lambda do
+    loop do
+      len = buf.getbyte(pos)
+      break if len.nil?
+      if len.zero?
+        pos += 1
+        break
+      elsif len >= 0xC0
+        pos += 2
+        break
+      else
+        pos += len + 1
+      end
+    end
+  end
+  qd.times { skip.call; pos += 4 }
+  ips = []
+  an.times do
+    skip.call
+    type, _cls, _ttl, rdlen = buf[pos, 10].to_s.unpack('nnNn')
+    break if type.nil?
+
+    pos += 10
+    ips << buf[pos, 4].unpack('C4').join('.') if type == 1 && rdlen == 4
+    pos += rdlen
+  end
+  ips
+rescue StandardError
+  []
+end
+
+# DoH 主机名用全部明文 DNS 一起查，每个主机最多留 4 个 IP。只问一家不行：那一家连不上，DoH 就全部查不了；
+# 入口域名又只有节点商 DoH 答得出来时，每一轮都会是 NO_DNS（v4 只问 resolvers 的第一个，2026-12 就这样停摆过）
+def resolve_doh_hosts(doh, resolvers)
+  pairs = doh.map { |_, host, _| host }.uniq.product(resolvers)
+  res = parallel(pairs.map { |host, srv| -> { lookup_plain(host, srv) } })
+  ips = Hash.new { |h, k| h[k] = [] }
+  pairs.each_with_index { |(host, _), i| ips[host] |= Array(res[i]).select { |ip| public_ip?(ip) } }
+  ips.transform_values { |list| list.first(4) }
+end
+
+# --resolve 把 DoH 主机名钉到上面查到的 IP，一个 IP 一次 curl，直到有答案。不能一次全给 curl：
+# 错的 IP 只要 TCP 能连上，TLS 失败时 curl 就直接退出，不会换下一个
+def lookup_doh(domain, url, host, port, ips)
+  return [] if ips.nil? || ips.empty?
+
+  ips.each do |ip|
+    out = capture(['curl', '-s', '-m', '5', '--resolve', "#{host}:#{port}:#{ip}",
+                   '-H', 'accept: application/dns-message', "#{url}?dns=#{dns_wire_query(domain)}"], 8)
+    found = dns_wire_parse(out.b)
+    return found unless found.empty?
+  end
+  []
+end
+
+def provider_paths(cfg)
+  providers = cfg['proxy-providers']
+  return [] unless providers.is_a?(Hash)
+
+  providers.values.filter_map do |pv|
+    File.expand_path(pv['path'], '/etc/openclash') if pv.is_a?(Hash) && pv['path'].is_a?(String)
+  end.uniq
+end
+
+def node_list(cfg, files)
+  list = Array(cfg['proxies'])
+  files.each do |file|
+    next unless File.file?(file)
+
+    begin
+      data = YAML.load_file(file, aliases: true)
+      list += Array(data['proxies']) if data.is_a?(Hash)
+    rescue StandardError
+      next
+    end
+  end
+  list
+end
+
+def scan_config(path)
+  cfg = YAML.load_file(path, aliases: true)
+  raise '顶层不是映射' unless cfg.is_a?(Hash)
+
+  files = provider_paths(cfg)
+  targets = {}
+  node_list(cfg, files).each do |p|
+    next unless p.is_a?(Hash)
+
+    host = p['server'].to_s.strip.downcase.chomp('.')
+    next if host.match?(IPV4_RE) || !host.match?(DOMAIN_RE)
+    next if UDP_TYPES.include?(p['type'].to_s.downcase)
+
+    port = p['port'].to_s
+    next unless port.match?(/\A\d{1,5}\z/) && port.to_i.between?(1, 65_535)
+
+    ports = (targets[host] ||= [])
+    ports << port if !ports.include?(port) && ports.size < MAX_PORTS
+  end
+  dns = cfg['dns'].is_a?(Hash) ? cfg['dns'] : {}
+  resolvers = (plain_dns(dns['proxy-server-nameserver']) + plain_dns(dns['default-nameserver']) + BUILTIN_DNS).uniq
+  doh = (doh_list(dns['proxy-server-nameserver']) + doh_list(dns['nameserver']) + doh_list(dns['fallback'])).uniq
+  [{ 'v' => META_VERSION, 'targets' => targets.sort.to_h, 'resolvers' => resolvers, 'doh' => doh,
+     'system_hosts' => dns['use-system-hosts'] != false },
+   files]
+end
+
+def stat_key(path)
+  st = File.stat(path)
+  [path, st.size, st.mtime.to_i]
+rescue SystemCallError
+  [path, -1, -1]
+end
+
+# 入口域名缓存：运行配置和各 provider 文件的大小、修改时间都没变才用
+def load_meta(path)
+  main = stat_key(path)
+  raise Errno::ENOENT, path if main[1] == -1
+
+  cache = File.join(RUN_DIR, 'targets.yaml')
+  cached = begin
+    c = File.file?(cache) ? YAML.load_file(cache) : nil
+    ok = c.is_a?(Hash) && c['main'] == main && c['meta'].is_a?(Hash) &&
+         c['meta']['v'].to_i >= META_VERSION &&
+         Array(c['deps']).all? { |d| d.is_a?(Array) && stat_key(d[0].to_s) == d }
+    ok ? c['meta'] : nil
+  rescue StandardError
+    nil
+  end
+  return cached if cached
+
+  meta, files = scan_config(path)
+  begin
+    write_atomic(cache, YAML.dump('main' => main, 'deps' => files.map { |f| stat_key(f) }, 'meta' => meta))
+  rescue StandardError
+    nil # 缓存写不进去不影响本轮
+  end
+  meta
+rescue StandardError => e
+  die('CONFIG_UNREADABLE', "#{path}：#{e.message.to_s[0, 160]}，没改文件", 3)
+end
+
+def cached_targets
+  c = YAML.load_file(File.join(RUN_DIR, 'targets.yaml'))
+  c.is_a?(Hash) && c['meta'].is_a?(Hash) ? c['meta']['targets'].to_h.keys : nil
+rescue StandardError
+  nil
+end
+
+# ---------- /etc/hosts 受管段 ----------
+
+def hosts_text
+  File.file?(HOSTS) ? File.read(HOSTS) : ''
+end
+
+# [:none | :ok | :broken, 各行, 受管段行号范围]
+def block_state(text)
+  lines = text.lines
+  begins = lines.each_index.select { |i| lines[i].start_with?(BEGIN_MARK) }
+  ends = lines.each_index.select { |i| lines[i].start_with?(END_MARK) }
+  return [:none, lines, nil] if begins.empty? && ends.empty?
+  return [:broken, lines, nil] unless begins.size == 1 && ends.size == 1 && begins[0] < ends[0]
+
+  [:ok, lines, (begins[0]..ends[0])]
+end
+
+def check_block!(text)
+  state, = block_state(text)
+  return unless state == :broken
+
+  die('HOSTS_BLOCK_BROKEN', "#{HOSTS} 的受管段首尾标记不成对或不止一段，没改文件，先人工检查", 4)
+end
+
+def current_pins(text)
+  state, lines, range = block_state(text)
+  pins = {}
+  return pins unless state == :ok
+
+  lines[(range.first + 1)...range.last].each do |l|
+    ip, d = l.split
+    (pins[d] ||= []) << ip if ip&.match?(IPV4_RE) && d
+  end
+  pins
+end
+
+def render_block(pins)
+  return '' if pins.empty?
+
+  lines = ["#{BEGIN_MARK} (managed by #{INSTALLED}, do not edit)"]
+  pins.sort.each { |d, ips| ips.each { |ip| lines << "#{ip}\t#{d}" } }
+  lines << END_MARK
+  "#{lines.join("\n")}\n"
+end
+
+def compose_hosts(text, pins)
+  check_block!(text)
+  state, lines, range = block_state(text)
+  base = (state == :ok ? lines[0...range.first] + lines[(range.last + 1)..] : lines).join
+  base += "\n" unless base.empty? || base.end_with?("\n")
+  base + render_block(pins)
+end
+
+def replace_hosts(new_text)
+  die('HOSTS_IS_SYMLINK', "#{HOSTS} 是符号链接，没改文件", 4) if File.symlink?(HOSTS)
+  st = File.stat(HOSTS)
+  tmp = "#{HOSTS}.r3ndns.#{Process.pid}"
+  File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |f|
+    f.write(new_text)
+    f.flush
+    f.fsync
+  end
+  File.chown(st.uid, st.gid, tmp)
+  File.chmod(st.mode & 0o7777, tmp)
+  File.rename(tmp, HOSTS)
+rescue SystemCallError => e
+  die('HOSTS_WRITE_FAILED', "#{HOSTS}：#{e.message}，没改文件", 4)
+ensure
+  File.unlink(tmp) if tmp && File.exist?(tmp)
+end
+
+# ---------- 状态 ----------
+
+def read_rows(name)
+  file = File.join(STATE_DIR, name)
+  return [] unless File.file?(file)
+
+  File.readlines(file, chomp: true).map(&:split).reject(&:empty?)
+end
+
+def load_seen
+  read_rows('seen').each_with_object({}) do |(d, ip, e), h|
+    (h[d] ||= {})[ip] = e.to_i if d && ip && e
+  end
+end
+
+def load_flaky
+  read_rows('flaky').each_with_object({}) { |(d, e), h| h[d] = e.to_i if d && e }
+end
+
+def dump_rows(rows)
+  rows.empty? ? '' : "#{rows.join("\n")}\n"
+end
+
+def save_state(seen, flaky)
+  write_if_changed(File.join(STATE_DIR, 'seen'),
+                   dump_rows(seen.sort.flat_map { |d, ips| ips.sort.map { |ip, e| "#{d} #{ip} #{e}" } }))
+  write_if_changed(File.join(STATE_DIR, 'flaky'), dump_rows(flaky.sort.map { |d, e| "#{d} #{e}" }))
+end
+
+def prune!(seen, flaky, now)
+  seen.each_value { |ips| ips.delete_if { |_, e| now - e > WINDOW } }
+  seen.delete_if { |_, ips| ips.empty? }
+  flaky.delete_if { |_, e| now - e > WINDOW }
+end
+
+def until_text(epoch)
+  Time.at(epoch + WINDOW).strftime('%m-%dT%H:%M')
+end
+
+# ---------- 探测 ----------
+
+def lookup_plain(domain, server)
+  out = capture(['nslookup', '-type=a', domain, server], 4)
+  ips = []
+  named = false
+  out.each_line do |l|
+    named = true if l.start_with?('Name:')
+    next unless named && l.start_with?('Address')
+
+    l.split.each { |tok| ips << tok if tok.match?(IPV4_RE) }
+  end
+  ips.uniq
+end
+
+def lookup_ecs(domain, client_ip)
+  out = capture(['curl', '-s', '-m', '3', "#{HTTPDNS}?dn=#{domain}&ip=#{client_ip}"], 4)
+  out.split(/[;,\s]+/).select { |x| x.match?(IPV4_RE) }.uniq
+end
+
+def tcp_ms(ip, port)
+  out = capture(['curl', '-s', '-o', '/dev/null', '--connect-timeout', '3', '-m', '4', '-k',
+                 '-w', '%{time_connect}', "https://#{ip}:#{port}/"], 6)
+  t = out.strip.to_f
+  t.positive? ? (t * 1000).round : nil
+end
+
+def gather_answers(targets, resolvers, doh = [])
+  jobs = []
+  slots = []
+  doh_ips = resolve_doh_hosts(doh, resolvers)
+  targets.each_key do |d|
+    resolvers.each do |srv|
+      jobs << -> { lookup_plain(d, srv) }
+      slots << [d, :plain]
+    end
+    doh.each do |url, host, port|
+      jobs << -> { lookup_doh(d, url, host, port, doh_ips[host]) }
+      slots << [d, :plain]
+    end
+    ECS_PROBES.each do |_, ip|
+      jobs << -> { lookup_ecs(d, ip) }
+      slots << [d, :ecs]
+    end
+  end
+  res = parallel(jobs)
+  plain = Hash.new { |h, k| h[k] = [] }
+  ecs = Hash.new { |h, k| h[k] = [] }
+  answered = false
+  slots.each_with_index do |(d, kind), i|
+    got = Array(res[i])
+    answered ||= !got.empty?
+    (kind == :plain ? plain : ecs)[d].concat(got.select { |ip| public_ip?(ip) })
+  end
+  targets.each_key do |d|
+    plain[d].uniq!
+    ecs[d].uniq!
+  end
+  [plain, ecs, answered]
+end
+
+def probe_tcp(targets, cand)
+  pairs = []
+  targets.each { |d, ports| cand[d].flatten.uniq.each { |ip| ports.each { |p| pairs << [ip, p] } } }
+  pairs.uniq!
+  res = parallel(pairs.map { |ip, p| -> { tcp_ms(ip, p) } })
+  lat = {}
+  pairs.each_with_index { |pp, i| lat[pp] = res[i] }
+  # 没连上的再测一次才算不通：偶尔丢一个包不该让钉的 IP 进进出出，也不该把健康域名记成出过坏答案
+  again = pairs.select { |pp| lat[pp].nil? }
+  unless again.empty?
+    res2 = parallel(again.map { |ip, p| -> { tcp_ms(ip, p) } })
+    again.each_with_index { |pp, i| lat[pp] = res2[i] }
+  end
+  lat
+end
+
+# ---------- 一轮 ----------
+
+def log_change(prev, pins)
+  parts = (prev.keys + pins.keys).uniq.sort.filter_map do |d|
+    a = prev[d] || []
+    b = pins[d] || []
+    next if a == b
+
+    "#{d}: #{a.empty? ? '-' : a.join(',')} -> #{b.empty? ? '-' : b.join(',')}"
+  end
+  return if parts.empty?
+
+  msg = parts.join('; ')
+  file = File.join(RUN_DIR, 'log')
+  old = File.file?(file) ? File.readlines(file).last(499) : []
+  write_atomic(file, old.join + "#{Time.now.strftime('%F %T')} #{msg}\n")
+  capture(['logger', '-t', 'r3mini-node-dns', msg], 5)
+end
+
+def write_report(path, now, lines)
+  head = "time=#{Time.at(now).strftime('%F %T %z')} config=#{path}"
+  write_atomic(File.join(RUN_DIR, 'last'), "#{([head] + lines).join("\n")}\n")
+end
+
+def run_round(write:)
+  path = runtime_config_path
+  meta = load_meta(path)
+  targets = meta['targets']
+  now = Time.now.to_i
+  check_block!(hosts_text)
+  prev = current_pins(hosts_text)
+  seen = load_seen
+  flaky = load_flaky
+
+  drop_gid!
+  plain, ecs, answered = gather_answers(targets, meta['resolvers'], Array(meta['doh']))
+  if !targets.empty? && !answered
+    msg = 'NO_DNS 所有 DNS 都没给出入口 IP（外网断了，或能用的 DNS 都查不到入口域名）：本轮不改文件'
+    if write
+      begin
+        write_report(path, now, [msg])
+      rescue StandardError
+        nil
+      end
+    end
+    puts msg
+    return
+  end
+
+  cand = {}
+  targets.each_key do |d|
+    a = plain[d]
+    b = ecs[d] - a
+    hist = (seen[d] || {}).select { |_, e| now - e <= WINDOW }.sort_by { |ip, e| [-e, ip] }.map(&:first)
+    cand[d] = [a, b, hist - a - b]
+  end
+  lat = probe_tcp(targets, cand)
+
+  pins = {}
+  rows = []
+  targets.each do |d, ports|
+    a, b, c = cand[d]
+    ok = ->(ip) { ports.all? { |p| lat[[ip, p]] } }
+    current = (a + b).uniq
+    good = (a + b + c).uniq.select(&ok)
+    dead = current.reject(&ok)
+    current.select(&ok).each do |ip|
+      old = (seen[d] ||= {})[ip]
+      seen[d][ip] = now if old.nil? || now - old >= REFRESH
+    end
+    flaky[d] = now if !dead.empty? && (flaky[d].nil? || now - flaky[d] >= REFRESH)
+    guarded = flaky[d] && now - flaky[d] <= WINDOW
+    # 已钉且仍测得通的保持原顺序，新测通的排在后面：DNS 答案来回换时不反复改写 /etc/hosts
+    kept = (prev[d] || []).select { |ip| good.include?(ip) }
+    # 钉着的 IP 即使任何 DNS 都不再答它，只要还测通就一直留在候选里：只靠 seen 的 7 天窗口会过期掉
+    kept.each { |ip| seen[d][ip] = now if (seen[d] ||= {})[ip].nil? || now - seen[d][ip] >= REFRESH }
+    pin = if !guarded then nil
+          elsif good.any? then (kept + (good - kept)).first(MAX_PIN)
+          else prev[d]
+          end
+    pins[d] = pin if pin && !pin.empty?
+    good_ms = good.map { |ip| "#{ip}(#{ports.map { |p| lat[[ip, p]] }.max}ms)" }
+    row = "#{d} ports=#{ports.join(',')} guarded=#{guarded ? "yes until=#{until_text(flaky[d])}" : 'no'} " \
+          "pin=#{pin&.join(',') || '-'} dead=#{dead.empty? ? '-' : dead.join(',')} " \
+          "good=#{good_ms.empty? ? '-' : good_ms.join(',')} answers=#{current.empty? ? '-' : current.join(',')}"
+    row += (prev[d] ? ' ALL_DEAD_KEEP_PREVIOUS' : ' ALL_DEAD_NO_PIN') if guarded && good.empty?
+    rows << row
+  end
+  prune!(seen, flaky, now)
+
+  text = hosts_text
+  new_text = compose_hosts(text, pins)
+  changed = new_text != text
+  summary = "RESULT_OK changed=#{changed ? 'yes' : 'no'} pinned=#{pins.size} domains=#{targets.size}"
+  summary += ' WARN_SYSTEM_HOSTS_OFF' unless meta['system_hosts']
+  if write
+    # 这一轮跑了太久、锁被别人接管，或者守护已经卸载（状态目录没了）：什么都不写
+    unless lock_owned?($r3_lock) && File.directory?(STATE_DIR)
+      die('LOCK_LOST', '这一轮跑得太久，锁已被接管或守护已卸载，没改文件', 6)
+    end
+    replace_hosts(new_text) if changed
+    begin
+      save_state(seen, flaky)
+      log_change(current_pins(text), pins) if changed
+      write_report(path, now, rows + [summary])
+    rescue SystemCallError, IOError => e
+      die('STATE_WRITE_FAILED', "/etc/hosts 已按本轮结果写好，但状态或报告没写成：#{e.message}", 5)
+    end
+  end
+  puts rows
+  puts summary
+end
+
+# ---------- 安装、卸载、状态 ----------
+
+def cron_lines
+  File.file?(CRON_PATH) ? File.readlines(CRON_PATH, chomp: true) : []
+rescue SystemCallError => e
+  die('CRON_READ_FAILED', "#{CRON_PATH}：#{e.message}，没改计划任务", 2)
+end
+
+def cron_write(lines, context)
+  text = lines.empty? ? '' : "#{lines.join("\n")}\n"
+  if CRON_DIRECT
+    File.write(CRON_PATH, text)
+  else
+    IO.popen(%w[crontab -], 'w') { |io| io.write(text) }
+    raise "crontab 退出码 #{$?.exitstatus}" unless $?.success?
+  end
+  raise '写完回读与预期不符' unless cron_lines == lines
+rescue StandardError => e
+  die('CRON_WRITE_FAILED', "#{context}：#{e.message}", 2)
+end
+
+def ours?(line)
+  line.strip.end_with?(CRON_TAG)
+end
+
+# crontab 目录原来是空的话，crond 开机时不会启动，crontab 命令也用不了：先放一个空表再启动它
+def start_crond
+  File.open(CRON_PATH, 'a', 0o600) {}
+  system('/etc/init.d/cron enable; /etc/init.d/cron start', out: File::NULL, err: File::NULL)
+end
+
+def install
+  require_root!
+  ensure_dirs(state: true)
+  start_crond unless CRON_DIRECT || system('pidof crond >/dev/null')
+  cron_write(cron_lines.reject { |l| ours?(l) } + [CRON_LINE], '加计划任务失败，没改其他计划任务')
+  out = IO.popen([SELF, 'run'], err: %i[child out], &:read)
+  print out
+  if $?.success? && out.lines.last.to_s.start_with?('RESULT_OK')
+    puts 'INSTALL_OK 计划任务已加（每分钟一轮），首轮成功'
+  else
+    puts 'INSTALL_INCOMPLETE 计划任务已加，但首轮没成功（见上面），下一分钟计划任务会再跑；用 status 看原因'
+    exit 5
+  end
+end
+
+def uninstall
+  require_root!
+  ensure_dirs(state: false)
+  with_lock(90) do
+    text = hosts_text
+    new_text = compose_hosts(text, {})
+    replace_hosts(new_text) if new_text != text
+    lines = cron_lines
+    if lines.any? { |l| ours?(l) }
+      cron_write(lines.reject { |l| ours?(l) }, '受管段已删，但计划任务没删掉，重跑 uninstall')
+    end
+    begin
+      %w[seen flaky].each do |f|
+        file = File.join(STATE_DIR, f)
+        File.unlink(file) if File.exist?(file)
+      end
+      Dir.rmdir(STATE_DIR) if File.directory?(STATE_DIR)
+    rescue SystemCallError => e
+      die('STATE_DIR_FAILED', "受管段和计划任务已删，#{STATE_DIR} 没删干净：#{e.message}", 2)
+    end
+  end
+  Dir.glob(File.join(RUN_DIR, '*')).each do |f|
+    File.directory?(f) ? clear_lock(f) : File.unlink(f)
+  rescue SystemCallError
+    nil
+  end
+  begin
+    Dir.rmdir(RUN_DIR) if File.directory?(RUN_DIR)
+  rescue SystemCallError
+    nil
+  end
+  puts "UNINSTALL_OK 受管段、计划任务、状态目录已删；脚本本身另删：rm -f #{INSTALLED}"
+end
+
+def status
+  puts "version=#{VERSION}"
+  puts "installed=#{File.directory?(STATE_DIR) ? 'yes' : 'no'}"
+  cron = begin
+    File.file?(CRON_PATH) && File.readlines(CRON_PATH, chomp: true).any? { |l| ours?(l) } ? 'installed' : 'absent'
+  rescue SystemCallError
+    'unreadable'
+  end
+  puts "cron=#{cron}"
+  last = File.join(RUN_DIR, 'last')
+  if File.file?(last)
+    age = Time.now.to_i - File.mtime(last).to_i
+    puts "last_run_age=#{age}s#{age > STALE_RUN ? ' STALE 计划任务可能没在跑' : ''}"
+    puts File.read(last)
+  else
+    puts 'last_run=none'
+  end
+  text = hosts_text
+  state, = block_state(text)
+  if state == :broken
+    puts 'hosts_block=BROKEN 首尾标记不成对或不止一段'
+  else
+    pins = current_pins(text)
+    puts "hosts_block=#{pins.empty? ? 'none' : pins.sort.map { |d, ips| "#{d}=#{ips.join(',')}" }.join(' ')}"
+  end
+  flaky = load_flaky
+  puts "guarded_until=#{flaky.empty? ? 'none' : flaky.sort.map { |d, e| "#{d}=#{until_text(e)}" }.join(' ')}"
+end
+
+def mark(arg, on)
+  d = arg.to_s.strip.downcase.chomp('.')
+  die('BAD_DOMAIN', "不是域名：#{arg.inspect}", 2) unless d.match?(DOMAIN_RE) && !d.match?(IPV4_RE)
+  require_root!
+  ensure_dirs(state: true)
+  with_lock(60) do
+    flaky = load_flaky
+    if on
+      flaky[d] = Time.now.to_i
+    else
+      flaky.delete(d)
+    end
+    save_state(load_seen, flaky)
+  end
+  known = cached_targets
+  note = known && !known.include?(d) ? '（注意：当前运行配置的入口域名里没有它，确认拼写）' : ''
+  if on
+    puts "MARKED #{d} 保护到 #{until_text(Time.now.to_i)}，下一轮生效#{note}"
+  else
+    puts "UNMARKED #{d} 已取消保护；之后 DNS 再给出连不上的答案会自动重新保护#{note}"
+  end
+end
+
+cmd = ARGV.shift.to_s
+case cmd
+when 'run'
+  require_root!
+  unless File.directory?(STATE_DIR)
+    puts "NOT_INSTALLED 没有 #{STATE_DIR}，什么都不做（先 install）"
+    exit 0
+  end
+  $r3_mode = :run
+  ensure_dirs(state: false)
+  lock = acquire_lock(0)
+  unless lock
+    puts 'LOCKED 上一轮还没跑完，本轮跳过'
+    exit 0
+  end
+  $r3_lock = lock
+  begin
+    run_round(write: true)
+  ensure
+    release_lock(lock)
+  end
+when 'dry-run'
+  require_root!
+  ensure_dirs(state: false)
+  run_round(write: false)
+when 'status' then status
+when 'install' then install
+when 'uninstall' then uninstall
+when 'mark' then mark(ARGV.shift, true)
+when 'unmark' then mark(ARGV.shift, false)
+when 'help', '-h', '--help', '' then puts USAGE
+else die('USAGE', "不认识的命令：#{cmd}（看 help）", 2)
+end
