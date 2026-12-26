@@ -144,8 +144,23 @@ rescue StandardError
   []
 end
 
-def plain_a(name, server = '223.5.5.5')
-  bypass(['nslookup', name, server], 5).scan(/^Address(?: \d+)?:\s*(\d+\.\d+\.\d+\.\d+)\s*$/).flatten.last
+def plain_a(name, server = nil)
+  # 只靠 223.5.5.5 一家不行：它连不上时，OpenClash 重启会把中转判成 all_hosts_down，
+  # 节点退回死入口、DoH 跟着断。按顺序试几家公共 DNS（gid 65534 直连），都不行再退回本机 dnsmasq。
+  [server, '119.29.29.29', '114.114.114.114', '223.5.5.5', '127.0.0.1'].compact.uniq.each do |srv|
+    ip = bypass(['nslookup', name, srv], 5).scan(/^Address(?: \d+)?:\s*(\d+\.\d+\.\d+\.\d+)\s*$/).flatten.last
+    return ip if ip
+  end
+  nil
+end
+
+def hosts_a(name)
+  File.read('/etc/hosts').each_line.filter_map do |l|
+    ip, host = l.split
+    ip if host == name && ip&.match?(/\A\d+\.\d+\.\d+\.\d+\z/)
+  end.first
+rescue StandardError
+  nil
 end
 
 def doh_a(name, dohs)
@@ -227,7 +242,7 @@ def cmd_hook(path)
   ok_hosts = {}
   report = []
   matched.map { |p| map[p['name'].to_s]['server'] }.uniq.each do |host|
-    ip = doh_a(host, dohs)
+    ip = hosts_a(host) || doh_a(host, dohs)
     ports = matched.map { |p| map[p['name'].to_s] }.select { |m| m['server'] == host }.map { |m| m['port'] }.uniq.first(CHECK_PORTS)
     up = ip && ports.all? { |pt| tcp_ok?(ip, pt) || tcp_ok?(ip, pt) }
     ok_hosts[host] = true if up
