@@ -1,0 +1,366 @@
+#!/bin/sh
+# r3mini-mesl-watchdog —— MESL 组当前节点连续不通时，自动挪到能用的替补；你选的节点恢复后自动切回。
+# 为什么不交给守护管：DNS 的 DoH 走 #MESL，MESL 一停在死节点，国外域名全解析不了，
+# 表现成「DNS 坏了」。看门狗只负责把 MESL 从死节点上挪开，节点仍以你手动选的为准：
+# - 你手动选的节点记为「首选」。看门狗切到替补后，首选连续 RECOVER_LIMIT 次测通就切回首选。
+# - 替补顺序：首选 → 首选同地区（家宽优先，最多 3 个）→ 日本、新加坡、台湾、韩国、英国、美国
+#   各 1 个（家宽优先）→ 香港最多 2 个（最后才用：很多 AI 服务不认香港出口）。
+# - 首选一直不通、替补又不在首选地区（比如落到了香港）：每 5 分钟试几个更靠前的（同地区、再其他非香港地区），通了就换过去。
+# - 替补期间你手动换了节点，就以你换的为新首选，不再切回旧的。
+# 2026-12-16 之前候选按「上次切过去的 → 香港 → 台湾…」排、也不切回，所以 MESL 一出故障就落到香港并一直停在那。
+#
+# 用法：r3mini-mesl-watchdog run|status|install|uninstall|dry-run（dry-run 只测、只打印，不切换、不写状态）
+# 环境变量（测试用）：R3MW_STATE R3MW_RUN R3MW_LOG R3MW_CRON R3MW_FAIL_LIMIT R3MW_TIMEOUT R3MW_GOOD_LIMIT
+#                     R3MW_MAX_CAND R3MW_RECOVER_LIMIT R3MW_RETRY_SLEEP R3MW_UPGRADE_EVERY R3MW_UPGRADE_TRY
+set -u
+SELF=/usr/sbin/r3mini-mesl-watchdog
+TAG='#r3mini-mesl-watchdog'
+STATE_DIR=${R3MW_STATE:-/etc/r3mini-mesl-watchdog}
+RUN_DIR=${R3MW_RUN:-/tmp/r3mini-mesl-watchdog}
+LOG=${R3MW_LOG:-/mnt/mmcblk0p6/mesl-watchdog/watch.log}
+CRON_FILE=${R3MW_CRON:-/etc/crontabs/root}
+CRON_LINE="* * * * * $SELF run >/dev/null 2>&1 $TAG"
+FAIL_LIMIT=${R3MW_FAIL_LIMIT:-2}
+TEST_TIMEOUT=${R3MW_TIMEOUT:-5000}
+GOOD_LIMIT=${R3MW_GOOD_LIMIT:-2000}
+MAX_CAND=${R3MW_MAX_CAND:-12}
+RECOVER_LIMIT=${R3MW_RECOVER_LIMIT:-2}
+RETRY_SLEEP=${R3MW_RETRY_SLEEP:-2}
+UPGRADE_EVERY=${R3MW_UPGRADE_EVERY:-5}
+UPGRADE_TRY=${R3MW_UPGRADE_TRY:-4}
+TEST_URL='https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204'
+OTHER_REGIONS='日本 新加坡 台湾 韩国 英国 美国'
+LAST_RESORT='香港'
+SAME_REGION_MAX=3
+LAST_RESORT_MAX=2
+# 长期状态（闪存，值变了才写）：home=首选 auto=看门狗切过去的替补（空=没在替补上） last_switch
+P=$STATE_DIR/state
+# 每分钟都变的计数放内存：fails home_ok last_ok current
+V=$RUN_DIR/state
+DRY=0
+
+msg() { echo "$*"; }
+log() {
+	if [ "$DRY" = 1 ]; then
+		echo "LOG $*"
+		return 0
+	fi
+	mkdir -p "${LOG%/*}" 2>/dev/null
+	printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null
+	# 超过 512KB 就留最后 200 行
+	if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 524288 ]; then
+		tail -n 200 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	fi
+}
+
+ctrl() { # $1=路径
+	curl -s -m 8 -H "Authorization: Bearer $SECRET" "http://127.0.0.1:$PORT$1" 2>/dev/null
+}
+
+enc() {
+	ruby -e 'print ARGV[0].bytes.map { |b| format("%%%02X", b) }.join' "$1" 2>/dev/null
+}
+
+delay_of() { # 名称 -> 毫秒；不通时输出空
+	d=$(ctrl "/proxies/$(enc "$1")/delay?url=$TEST_URL&timeout=$TEST_TIMEOUT" | jsonfilter -e '@.delay' 2>/dev/null)
+	case "$d" in
+		''|*[!0-9]*) echo '' ;;
+		*) echo "$d" ;;
+	esac
+}
+
+test_node() { # 名称 -> 毫秒；第一次不通隔 RETRY_SLEEP 秒再测一次，免得一次抖动就算不通
+	t=$(delay_of "$1")
+	if [ -z "$t" ]; then
+		sleep "$RETRY_SLEEP"
+		t=$(delay_of "$1")
+	fi
+	echo "$t"
+}
+
+read_secret() {
+	SECRET=$(uci -q get openclash.config.dashboard_password)
+	PORT=$(uci -q get openclash.config.cn_port)
+	PORT=${PORT:-9090}
+}
+
+kv_get() { # $1=文件 $2=键
+	[ -f "$1" ] || return 0
+	sed -n "s/^$2=//p" "$1" | tail -1
+}
+
+kv_set() { # $1=文件 $2=键 $3=值；值没变就不写
+	[ "$DRY" = 1 ] && return 0
+	grep -q "^$2=" "$1" 2>/dev/null && [ "$(kv_get "$1" "$2")" = "$3" ] && return 0
+	mkdir -p "${1%/*}"
+	{ grep -v "^$2=" "$1" 2>/dev/null; printf '%s=%s\n' "$2" "$3"; } >"$1.new" && mv "$1.new" "$1"
+}
+
+lock() {
+	mkdir -p "$RUN_DIR"
+	if mkdir "$RUN_DIR/lock" 2>/dev/null; then
+		echo $$ >"$RUN_DIR/lock/pid"
+		return 0
+	fi
+	# 上一轮的进程已经不在了就接管
+	old=$(cat "$RUN_DIR/lock/pid" 2>/dev/null || echo 0)
+	if [ "$old" -gt 0 ] 2>/dev/null && kill -0 "$old" 2>/dev/null; then
+		return 1
+	fi
+	rm -rf "$RUN_DIR/lock"
+	mkdir "$RUN_DIR/lock" 2>/dev/null && echo $$ >"$RUN_DIR/lock/pid" && return 0
+	return 1
+}
+unlock() { rm -rf "$RUN_DIR/lock"; }
+
+json_name() { # 名称 -> {"name":"..."}，名字里有引号/反斜杠就拒绝
+	case "$1" in
+		*'"'*|*'\'*) return 1 ;;
+	esac
+	printf '{"name":"%s"}' "$1"
+}
+
+region_of() { # 「🇺🇸 美国 12 家宽」→ 美国
+	printf '%s\n' "$1" | awk '{print $2}'
+}
+
+by_region() { # $1=地区 $2=个数：从标准输入的节点里挑这个地区的，家宽排前
+	list=$(cat)
+	{
+		printf '%s\n' "$list" | grep -E -- "(^| )$1( |\$)" | grep -F -- '家宽'
+		printf '%s\n' "$list" | grep -E -- "(^| )$1( |\$)"
+	} | awk 'NF && !seen[$0]++' | head -n "$2"
+}
+
+# 候选顺序：首选 → 首选同地区 → 其他地区各 1 个 → 香港（最后）；去掉内置项和当前节点。
+candidates() { # $1=当前 $2=首选
+	all=$(ctrl /proxies/MESL | jsonfilter -e '@.all[*]' 2>/dev/null \
+		| grep -v -x -e 'Fallback' -e 'Auto' -e 'DIRECT' -e 'REJECT' -e 'REJECT-DROP' -e 'PASS' -e 'COMPATIBLE' \
+		| grep -v -F -x -- "$1")
+	[ -n "$all" ] || return 0
+	hr=$(region_of "$2")
+	{
+		[ -n "$2" ] && printf '%s\n' "$all" | grep -F -x -- "$2"
+		[ -n "$hr" ] && printf '%s\n' "$all" | by_region "$hr" "$SAME_REGION_MAX"
+		for r in $OTHER_REGIONS; do
+			[ "$r" = "$hr" ] || printf '%s\n' "$all" | by_region "$r" 1
+		done
+		[ "$hr" = "$LAST_RESORT" ] || printf '%s\n' "$all" | by_region "$LAST_RESORT" "$LAST_RESORT_MAX"
+	} | grep -v -F -x -- "$1" | awk 'NF && !seen[$0]++'
+}
+
+switch_to() { # $1=目标 $2=日志文字
+	body=$(json_name "$1") || { log "BADNAME $1 含引号，跳过"; return 1; }
+	if [ "$DRY" = 1 ]; then
+		printf 'WOULD %s\n' "$2"
+		return 0
+	fi
+	code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 -X PUT -H "Authorization: Bearer $SECRET" \
+		-H 'Content-Type: application/json' "http://127.0.0.1:$PORT/proxies/MESL" --data-binary "$body" 2>/dev/null)
+	after=$(ctrl /proxies/MESL | jsonfilter -e '@.now' 2>/dev/null)
+	if [ "$code" = '204' ] && [ "$after" = "$1" ]; then
+		kv_set "$V" fails 0
+		kv_set "$V" home_ok 0
+		kv_set "$V" current "$1"
+		if [ "$1" = "$(kv_get "$P" home)" ]; then
+			kv_set "$P" auto ''
+		else
+			kv_set "$P" auto "$1"
+		fi
+		kv_set "$P" last_switch "$(date +%s)"
+		log "$2"
+		printf '%s\n' "$2"
+	else
+		log "ERROR 切换失败 http=$code now=$after want=$1"
+		printf 'ERROR http=%s now=%s\n' "$code" "$after"
+		return 1
+	fi
+}
+
+rank_of() { # $1=节点 $2=首选：0 首选 1 同地区 2 其他地区 3 香港（首选不在香港时）
+	[ "$1" = "$2" ] && { echo 0; return; }
+	r1=$(region_of "$1")
+	r2=$(region_of "$2")
+	[ -n "$r2" ] && [ "$r1" = "$r2" ] && { echo 1; return; }
+	[ "$r1" = "$LAST_RESORT" ] && { echo 3; return; }
+	echo 2
+}
+
+try_upgrade() { # $1=首选 $2=当前替补：替补不在首选地区时，每 UPGRADE_EVERY 轮试几个更靠前的，通了就换过去
+	cr=$(rank_of "$2" "$1")
+	[ "$cr" -le 1 ] && return 1
+	k=$(kv_get "$V" upgrade_tick)
+	k=$(( ${k:-0} + 1 ))
+	if [ "$k" -lt "$UPGRADE_EVERY" ]; then
+		kv_set "$V" upgrade_tick "$k"
+		return 1
+	fi
+	kv_set "$V" upgrade_tick 0
+	better=$(candidates "$2" "$1" | grep -v -F -x -- "$1" | while IFS= read -r c; do
+		[ "$(rank_of "$c" "$1")" -lt "$cr" ] && printf '%s\n' "$c"
+	done | head -n "$UPGRADE_TRY")
+	oldifs=$IFS
+	IFS='
+'
+	for c in $better; do
+		ud=$(delay_of "$c")
+		if [ -n "$ud" ] && [ "$ud" -le "$GOOD_LIMIT" ]; then
+			IFS=$oldifs
+			switch_to "$c" "UPGRADE $2 -> $c (${ud}ms, 首选 $1 仍不通)"
+			return 0
+		fi
+	done
+	IFS=$oldifs
+	return 1
+}
+
+try_home() { # $1=首选 $2=当前替补：首选连续 RECOVER_LIMIT 次测通就切回；首选还不通就看能不能换个更好的替补
+	hd=$(test_node "$1")
+	if [ -z "$hd" ] || [ "$hd" -gt "$GOOD_LIMIT" ]; then
+		kv_set "$V" home_ok 0
+		try_upgrade "$1" "$2" && return 0
+		printf 'OK %s (standby; home %s still down)\n' "$2" "$1"
+		return 0
+	fi
+	ok=$(kv_get "$V" home_ok)
+	ok=$(( ${ok:-0} + 1 ))
+	if [ "$ok" -lt "$RECOVER_LIMIT" ]; then
+		kv_set "$V" home_ok "$ok"
+		log "HOME_OK 首选 $1 测通 ${hd}ms（第 $ok 次，连续 $RECOVER_LIMIT 次就切回）"
+		printf 'OK %s (standby; home %s up x%s)\n' "$2" "$1" "$ok"
+		return 0
+	fi
+	switch_to "$1" "RETURN $2 -> $1 (首选恢复 ${hd}ms)"
+}
+
+do_run() {
+	read_secret
+	[ -n "$SECRET$PORT" ] || { log 'SKIP 读不到控制器口令/端口'; return 1; }
+
+	now=$(ctrl /proxies/MESL | jsonfilter -e '@.now' 2>/dev/null)
+	[ -n "$now" ] || { log 'SKIP 控制器没响应或没有 MESL 组'; return 0; }
+
+	# 旧版把计数也写在闪存上的状态文件里，只留长期的三项
+	if [ "$DRY" != 1 ] && grep -q -e '^last_good=' -e '^fails=' "$P" 2>/dev/null; then
+		grep -e '^home=' -e '^auto=' -e '^last_switch=' "$P" >"$P.new"
+		mv "$P.new" "$P"
+	fi
+
+	home=$(kv_get "$P" home)
+	auto=$(kv_get "$P" auto)
+	# 没在替补上，或者当前已经不是看门狗切过去的那个：当前就是你选的
+	if [ -z "$auto" ] || [ "$now" != "$auto" ]; then
+		if [ -n "$auto" ]; then
+			log "MANUAL 替补 $auto 被改成 $now，以 $now 为首选"
+		elif [ -n "$home" ] && [ "$now" != "$home" ]; then
+			log "HOME 首选 $home -> $now"
+		fi
+		home=$now
+		auto=''
+		kv_set "$P" home "$home"
+		kv_set "$P" auto ''
+	fi
+
+	d=$(test_node "$now")
+	if [ -n "$d" ]; then
+		kv_set "$V" fails 0
+		kv_set "$V" current "$now"
+		[ "$DRY" = 1 ] || date +%s >"$RUN_DIR/last_ok" 2>/dev/null
+		if [ -n "$auto" ]; then
+			try_home "$home" "$now"
+			return 0
+		fi
+		printf 'OK %s %sms\n' "$now" "$d"
+		return 0
+	fi
+
+	fails=$(kv_get "$V" fails)
+	fails=$(( ${fails:-0} + 1 ))
+	kv_set "$V" fails "$fails"
+	if [ "$fails" -lt "$FAIL_LIMIT" ]; then
+		log "FAIL $now 第 $fails 次不通，未到阈值 $FAIL_LIMIT"
+		printf 'FAIL %s x%s\n' "$now" "$fails"
+		return 0
+	fi
+
+	log "DEAD $now 连续 $fails 次不通，开始找可用节点（首选 $home）"
+	n=0
+	chosen=''
+	chosen_ms=''
+	# 按行读候选：节点名带空格，按默认 IFS 拆会把「🇭🇰 香港 01」拆成三段去测
+	cands=$(candidates "$now" "$home" | head -n "$MAX_CAND")
+	oldifs=$IFS
+	IFS='
+'
+	for c in $cands; do
+		n=$((n + 1))
+		cd_=$(delay_of "$c")
+		if [ -n "$cd_" ] && [ "$cd_" -le "$GOOD_LIMIT" ]; then
+			chosen=$c
+			chosen_ms=$cd_
+			break
+		fi
+	done
+	IFS=$oldifs
+	if [ -z "$chosen" ]; then
+		log "NONE 试了 $n 个候选都不通，保持原样等下一轮"
+		printf 'NONE tried=%s\n' "$n"
+		return 0
+	fi
+	switch_to "$chosen" "SWITCH $now -> $chosen (${chosen_ms}ms, 试了 $n 个, 首选 $home)"
+}
+
+do_status() {
+	read_secret
+	echo "current=$(ctrl /proxies/MESL | jsonfilter -e '@.now' 2>/dev/null)"
+	echo "home=$(kv_get "$P" home) auto=$(kv_get "$P" auto) last_switch=$(kv_get "$P" last_switch)"
+	echo "fails=$(kv_get "$V" fails) home_ok=$(kv_get "$V" home_ok) last_ok=$(cat "$RUN_DIR/last_ok" 2>/dev/null)"
+	echo "cron=$(grep -c -- "$TAG" "$CRON_FILE" 2>/dev/null || echo 0)"
+	echo "log=$LOG"
+	[ -f "$LOG" ] && tail -n 5 "$LOG"
+}
+
+do_install() {
+	mkdir -p "$STATE_DIR" "${LOG%/*}"
+	chmod 755 "$SELF"
+	if [ -f "$CRON_FILE" ]; then
+		grep -q -- "$TAG" "$CRON_FILE" || printf '%s\n' "$CRON_LINE" >>"$CRON_FILE"
+	else
+		printf '%s\n' "$CRON_LINE" >"$CRON_FILE"
+	fi
+	cron_reload
+	# crontab 目录原来是空的话，crond 开机时不会启动，这里补上
+	pidof crond >/dev/null || { /etc/init.d/cron enable; /etc/init.d/cron start; } 2>/dev/null
+	grep -q -- "$TAG" "$CRON_FILE" && msg INSTALL_OK || { msg INSTALL_FAILED; return 1; }
+}
+
+cron_reload() { # BusyBox crond 不会自己发现直接改过的 crontab：把用户名写进 cron.update，下一分钟它就重读
+	printf '%s\n' "${CRON_FILE##*/}" >>"${CRON_FILE%/*}/cron.update" 2>/dev/null
+}
+
+do_uninstall() {
+	if [ -f "$CRON_FILE" ]; then
+		grep -v -- "$TAG" "$CRON_FILE" >"$CRON_FILE.new" 2>/dev/null
+		# grep 退出码 1 是“删完一行不剩”，也要写回；大于 1 才是真出错
+		if [ $? -le 1 ]; then mv "$CRON_FILE.new" "$CRON_FILE"; else rm -f "$CRON_FILE.new"; fi
+		cron_reload
+	fi
+	rm -rf "$STATE_DIR" "$RUN_DIR"
+	msg UNINSTALL_OK
+}
+
+case "${1:-}" in
+	run)
+		lock || exit 0
+		trap 'unlock' EXIT INT TERM
+		do_run
+		;;
+	dry-run)
+		DRY=1
+		do_run
+		;;
+	status) do_status ;;
+	install) do_install ;;
+	uninstall) do_uninstall ;;
+	*) msg "用法: $0 run|status|install|uninstall|dry-run"; exit 2 ;;
+esac

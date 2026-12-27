@@ -17,7 +17,8 @@ mode() { ruby -e 'printf("%o", File.stat(ARGV[0]).mode & 07777)' "$1"; }
 ng() { fail=$((fail + 1)); echo "FAIL $1"; }
 RT=/etc/openclash/$(basename "$(uci -q get openclash.config.config_path)")
 # 测试从订阅原文件起步（运行配置可能已经被正式 hook 换过入口）
-BASE=$(uci -q get openclash.config.config_path)
+# 当前订阅已经是中转入口时，用 BASE=<只有直连入口的订阅副本> 指定另一份
+BASE=${BASE:-$(uci -q get openclash.config.config_path)}
 SNAP=${SNAP:-}
 [ -f "$SNAP" ] || { echo "先用 SNAP=<带中转入口的旧副本> 指定旧订阅副本"; exit 2; }
 CORE=/etc/openclash/core/clash_meta
@@ -29,7 +30,7 @@ cp "$BASE" "$T/cfg.yaml"
 "$G" hook "$T/cfg.yaml" > "$T/out1"; grep -q 'skip reason=no_map' "$T/out1" && cmp -s "$T/cfg.yaml" "$BASE" && ok no-map-untouched || { ng no-map-untouched; cat "$T/out1"; }
 
 echo "== T2 建对照表（不含密码）"
-"$G" build-map "$SNAP" > "$T/out2"; cat "$T/out2"
+"$G" build-map "$SNAP" "$BASE" > "$T/out2"; cat "$T/out2"
 grep -q '^MAP_OK nodes=' "$T/out2" && ok build-map || ng build-map
 grep -q 'password' "$T/state/map.yaml" && ng map-no-password || ok map-no-password
 [ "$(mode "$T/state/map.yaml")" = 600 ] && ok map-mode-600 || ng map-mode-600
